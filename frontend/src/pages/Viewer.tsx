@@ -18,6 +18,7 @@ import { useDebouncedValue } from "@mantine/hooks";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type MouseEvent, type SubmitEvent, type ReactNode, useRef, useState } from "react";
 import { type Series, type SliceTarget, WINDOW_LIMITS, api, axialUrl, imageError, isStale, sagittalUrl } from "../api";
+import { type LocationUnit, locationValue, parseLocation } from "../location";
 
 const PRESETS = [
   { label: "Soft tissue", width: 400, level: 40 },
@@ -101,45 +102,40 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
       onStale();
     }
   };
-  const [mode, setMode] = useState<"mm" | "index">("mm");
-  const [input, setInput] = useState<string | number>("");
+  const [mode, setMode] = useState<LocationUnit>("mm");
+  const [draft, setDraft] = useState<{ unit: LocationUnit; value: string | number } | null>(null);
   const [target, setTarget] = useState<SliceTarget>({ index: Math.floor(series.num_slices / 2) });
-  const located = useQuery({
-    queryKey: ["locate", series.id, series.updated_at, target],
+  const locateQuery = (requested: SliceTarget) => ({
+    queryKey: ["locate", series.id, series.updated_at, requested],
     queryFn: () =>
-      api.locate(series, target).catch((error: unknown) => {
+      api.locate(series, requested).catch((error: unknown) => {
         stale(error);
         throw error;
       }),
-    placeholderData: keepPreviousData, // keep showing the last slice while the next one is found
   });
+  const located = useQuery({ ...locateQuery(target), placeholderData: keepPreviousData });
   const slice = located.data;
 
-  // The input follows the shown slice (slider, sagittal click, Show), except a z the user entered stays as typed.
-  const [synced, setSynced] = useState(slice);
-  if (slice !== synced) {
-    setSynced(slice);
-    if (slice && (mode === "index" || "index" in target)) setInput(mode === "index" ? slice.index : Number(slice.z.toFixed(2)));
-  }
+  // An unsubmitted edit needs its own lookup when switching units. The marker still follows the submitted target.
+  const pending = draft && draft.unit !== mode ? parseLocation(draft.unit, draft.value) : undefined;
+  const conversion = useQuery({ ...locateQuery(pending ?? target), enabled: pending !== undefined });
+  const input = draft?.unit === mode ? draft.value : pending
+    ? locationValue(mode, pending, conversion.data)
+    : locationValue(mode, target, located.isPlaceholderData ? undefined : slice);
 
   const [windowing, setWindowing] = useState({ width: 400, level: 40 });
   const [shown] = useDebouncedValue(windowing, 250); // one image request after typing stops, not one per keystroke
   const preset = PRESETS.find((p) => p.width === windowing.width && p.level === windowing.level)?.label ?? ""; // "": typed values match no preset, so none is highlighted
 
-  // Switching units keeps the location: the typed value is converted, or the shown slice is used when nothing is typed.
-  function switchUnit(next: "mm" | "index") {
-    const step = series.num_slices > 1 ? (series.z_max - series.z_min) / (series.num_slices - 1) : 1; // spacing is validated uniform
-    const toIndex = (z: number) => Math.min(series.num_slices - 1, Math.max(0, Math.round((z - series.z_min) / step)));
-    const toZ = (index: number) => Number((series.z_min + index * step).toFixed(2));
-    const typed = input === "" ? NaN : Number(input); // NaN also covers partial input such as "-"
-    setMode(next);
-    if (Number.isFinite(typed)) setInput(next === "index" ? toIndex(typed) : toZ(typed));
-    else if (slice) setInput(next === "index" ? slice.index : Number(slice.z.toFixed(2)));
+  function selectTarget(next: SliceTarget) {
+    setDraft(null);
+    setTarget(next);
   }
 
   function show(event: SubmitEvent) {
     event.preventDefault();
-    if (input !== "") setTarget(mode === "mm" ? { z: Number(input) } : { index: Number(input) });
+    const requested = parseLocation(mode, input);
+    if (requested) selectTarget(requested);
   }
 
   // Sagittal image rows run from the highest z (top) to the lowest; the line goes through the middle of the slice's row.
@@ -149,7 +145,7 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
   function pickSlice(event: MouseEvent<HTMLDivElement>) {
     const box = event.currentTarget.getBoundingClientRect();
     const row = Math.floor(((event.clientY - box.top) / box.height) * series.num_slices);
-    setTarget({ index: Math.min(series.num_slices - 1, Math.max(0, series.num_slices - 1 - row)) });
+    selectTarget({ index: Math.min(series.num_slices - 1, Math.max(0, series.num_slices - 1 - row)) });
   }
 
   // Every control sits in one toolbar row, so the images and the details column both fit the window height.
@@ -162,7 +158,7 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
             <SegmentedControl
               aria-label="Location unit"
               value={mode}
-              onChange={(value) => switchUnit(value as "mm" | "index")}
+              onChange={(value) => setMode(value as LocationUnit)}
               data={[
                 { value: "mm", label: "z (mm)" },
                 { value: "index", label: "Index" },
@@ -178,9 +174,10 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
               }
               allowDecimal={mode === "mm"}
               value={input}
-              onChange={setInput}
+              onChange={(value) => setDraft({ unit: mode, value })}
+              error={pending && conversion.error?.message}
             />
-            <Button type="submit">Show</Button>
+            <Button type="submit" disabled={input === ""}>Show</Button>
           </Group>
         </form>
         <Group gap="xs" align="flex-end">
@@ -258,7 +255,7 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
               min={0}
               max={series.num_slices - 1}
               value={"index" in target ? target.index : (slice?.index ?? 0)}
-              onChange={(index) => setTarget({ index })}
+              onChange={(index) => selectTarget({ index })}
               label={(index) => `Slice ${index}`}
               aria-label="Slice"
             />

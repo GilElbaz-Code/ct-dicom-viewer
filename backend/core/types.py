@@ -11,6 +11,7 @@ class JobRecord(TypedDict):
     id: int
     path: str
     batch_id: UUID | None
+    csv_row: int | None
     status: JobStatus
     error: str | None
     series_id: int | None

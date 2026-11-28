@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Query, Response
 
 from api.schemas import CONFLICT, INVALID, NOT_FOUND, PNG, BeforeId, Limit, Located, Series
+from core.config import settings
 from core.types import LocatedRecord, SeriesRecord
 from services import viewer
 
@@ -20,19 +21,28 @@ Version = Annotated[
     datetime | None,
     Query(description="The series' updated_at as last read; if it was indexed again since, the answer is 409"),
 ]
-# Re-indexing can change an image, so the cache is short; the UI also sends `v`, so a URL names one version.
-IMAGE_CACHE = {"Cache-Control": "private, max-age=300"}
+
+
+def image_cache() -> dict[str, str]:
+    return {"Cache-Control": f"private, max-age={settings.image_cache_seconds}"}
 
 
 @router.get("", status_code=HTTPStatus.OK, response_model=list[Series], responses=INVALID)
 def search(
     max_slice_thickness: Annotated[float | None, Query(gt=0, description="Only series thinner than this (mm)")] = None,
     description: Annotated[str | None, Query(description="Text in the study or series description")] = None,
+    study_description: Annotated[str | None, Query(description="Text in the study description only")] = None,
+    per_study: Annotated[bool, Query(description="One row per study: its newest matching series")] = False,
     before_id: BeforeId = None,
     limit: Limit = 100,
 ) -> list[SeriesRecord]:
     return viewer.search(
-        max_slice_thickness=max_slice_thickness, description=description, before_id=before_id, limit=limit
+        max_slice_thickness=max_slice_thickness,
+        description=description,
+        study_description=study_description,
+        per_study=per_study,
+        before_id=before_id,
+        limit=limit,
     )
 
 
@@ -68,7 +78,7 @@ def axial(
     return Response(
         content=viewer.axial_png(series_id=series_id, index=index, width=window, level=level, version=v),
         media_type="image/png",
-        headers=IMAGE_CACHE,
+        headers=image_cache(),
     )
 
 
@@ -82,5 +92,5 @@ def sagittal(series_id: SeriesId, window: Width = 400, level: Level = 40, v: Ver
     return Response(
         content=viewer.sagittal_png(series_id=series_id, width=window, level=level, version=v),
         media_type="image/png",
-        headers=IMAGE_CACHE,
+        headers=image_cache(),
     )

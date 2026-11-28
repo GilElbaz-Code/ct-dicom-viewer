@@ -1,11 +1,15 @@
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from core.config import settings
 from core.errors import InvalidInput
 from db import pool as pool_module
-from services import jobs, viewer
+from db import repository
+from services import ingest, jobs, viewer
+from services.lease import Lease
 
 POSITIONS = [-10.0, -7.5, -5.0, -2.5, 0.0]
 
@@ -89,3 +93,46 @@ def test_concurrent_first_requests_share_one_pool(monkeypatch):
     assert len(built) == 1
     assert len(results) == 8
     assert all(result is built[0] for result in results)
+
+
+def test_unexpected_errors_are_not_shown_to_users():
+    leaky = ValueError("bad value in /data/patient/IM0001")
+    assert ingest.describe(exc=leaky, stage="decoding pixels", job_id=7) == (
+        "Unexpected error while decoding pixels; see the worker log for job 7"
+    )
+    assert ingest.describe(exc=InvalidInput("A volume needs at least 2 slices"), stage="x", job_id=7) == (
+        "A volume needs at least 2 slices"
+    )
+
+
+def watch_lease(monkeypatch, renew, seconds):
+    """Run a lease with fast timings (1 s lease, renewal every 0.25 s) and report whether it was lost in time."""
+    monkeypatch.setattr(settings, "lease_seconds", 1.0)
+    monkeypatch.setattr(settings, "heartbeat_seconds", 0.25)
+    monkeypatch.setattr(repository, "renew_lease", renew)
+    with Lease(claim=SimpleNamespace(job_id=1)) as lease:
+        return lease.lost.wait(timeout=seconds)
+
+
+def test_lease_survives_a_failed_renewal(monkeypatch):
+    calls = []
+
+    def renew(claim):
+        calls.append(claim)
+        if len(calls) == 1:
+            raise TimeoutError("pool timeout")
+        return True
+
+    assert not watch_lease(monkeypatch, renew, seconds=1.5)  # longer than the lease: later renewals kept it
+    assert len(calls) > 2
+
+
+def test_lease_is_lost_before_it_expires_when_renewal_keeps_failing(monkeypatch):
+    def renew(claim):
+        raise TimeoutError("pool timeout")
+
+    assert watch_lease(monkeypatch, renew, seconds=1.0)  # set within the 1 s lease (gives up at about 0.75 s)
+
+
+def test_lease_is_lost_at_once_when_the_token_no_longer_holds_it(monkeypatch):
+    assert watch_lease(monkeypatch, lambda claim: False, seconds=0.6)

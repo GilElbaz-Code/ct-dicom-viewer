@@ -7,7 +7,6 @@ from uuid import UUID, uuid4
 
 from redis import Redis
 from rq import Queue
-from rq.job import Job, JobStatus
 
 from core.config import settings
 from core.errors import InvalidInput
@@ -15,21 +14,12 @@ from core.types import JobRecord
 from db import repository
 from services import ingest
 
-MAX_CSV_BYTES = 1_000_000
-# Data rows per CSV (one job each). Bounds one request's transaction, response and queue additions; it does not
-# limit how many jobs several requests can queue in total.
-MAX_CSV_ROWS = 1_000
-
-
-REDIS_TIMEOUT_SECONDS = 3  # a hung Redis fails the relay's pass quickly; the outbox retries it
-
 
 @cache
 def queue() -> Queue:
+    timeout = settings.redis_timeout_seconds  # a hung Redis fails the relay's pass quickly; the outbox retries it
     return Queue(
-        connection=Redis.from_url(
-            url=settings.redis_url, socket_connect_timeout=REDIS_TIMEOUT_SECONDS, socket_timeout=REDIS_TIMEOUT_SECONDS
-        )
+        connection=Redis.from_url(url=settings.redis_url, socket_connect_timeout=timeout, socket_timeout=timeout)
     )
 
 
@@ -38,11 +28,11 @@ def publish(job_ids: list[int]) -> None:
     (a second copy would only inflate the queue length); any other duplicate is harmless."""
     q = queue()
     rq_ids = [f"ingest-{job_id}" for job_id in job_ids]
-    waiting = {
-        job.id
-        for job in Job.fetch_many(rq_ids, connection=q.connection)
-        if job is not None and job.get_status(refresh=False) == JobStatus.QUEUED  # fetch_many already loaded it
-    }
+    # RQ keeps the job record and queue list separately. Only a list entry can reach a worker.
+    with q.connection.pipeline(transaction=False) as pipe:
+        for rq_id in rq_ids:
+            pipe.lpos(q.key, rq_id)
+        positions = pipe.execute()
     batch = [
         Queue.prepare_data(
             ingest.run,
@@ -53,34 +43,47 @@ def publish(job_ids: list[int]) -> None:
             result_ttl=0,
             failure_ttl=86400,
         )
-        for job_id, rq_id in zip(job_ids, rq_ids, strict=True)
-        if rq_id not in waiting
+        for job_id, rq_id, position in zip(job_ids, rq_ids, positions, strict=True)
+        if position is None
     ]
     if batch:
         q.enqueue_many(batch)
 
 
-def submit(paths: list[str], batch_id: UUID | None = None) -> list[JobRecord]:
-    return repository.create_jobs(paths=paths, batch_id=batch_id)
+def submit(path: str) -> JobRecord:
+    """One folder, checked now: a typo or a path outside the data directory is answered at once, not as a failed job."""
+    ingest.resolve_inside_data_dir(raw=path)
+    return repository.create_jobs(paths=[path], batch_id=None)[0]
 
 
-def submit_csv(content: bytes) -> list[JobRecord]:
-    return submit(paths=parse_csv(content=content), batch_id=uuid4())
+def submit_csv(content: bytes, batch_id: UUID | None = None) -> list[JobRecord]:
+    """Rows are checked by their jobs, so one bad row fails alone. A client batch_id makes a retried upload safe."""
+    rows = parse_csv_rows(content=content)
+    return repository.create_jobs(
+        paths=[path for _, path in rows], batch_id=batch_id or uuid4(), csv_rows=[row for row, _ in rows]
+    )
 
 
 def parse_csv(content: bytes) -> list[str]:
-    """One DICOM directory per row, in the first column. A 'path' header row and blank rows are skipped.
+    """The paths alone, in order."""
+    return [path for _, path in parse_csv_rows(content=content)]
+
+
+def parse_csv_rows(content: bytes) -> list[tuple[int, str]]:
+    """(row, path) per DICOM directory, in the first column. A 'path' header row and blank rows are skipped but
+    counted: row is the 1-based row number a spreadsheet shows, so a failed job points at its line in the file.
     More than MAX_CSV_ROWS data rows reject the whole CSV, found while reading: the rest is never collected."""
-    if len(content) > MAX_CSV_BYTES:
-        raise InvalidInput("The CSV is larger than 1 MB")
+    if len(content) > settings.max_csv_bytes:
+        raise InvalidInput(f"The CSV is larger than {settings.max_csv_bytes / 1_000_000:g} MB")
     try:
         text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise InvalidInput("The CSV must be UTF-8 text") from None
-    paths: list[str] = []
+    paths: list[tuple[int, str]] = []
     header_checked = False
     try:
-        for row in csv.reader(io.StringIO(text), strict=True):
+        # A record, not reader.line_num: a quoted field with a line break is still one spreadsheet row.
+        for number, row in enumerate(csv.reader(io.StringIO(text), strict=True), start=1):
             path = row[0].strip() if row else ""
             if not path:
                 continue
@@ -88,9 +91,11 @@ def parse_csv(content: bytes) -> list[str]:
                 header_checked = True
                 if path.lower() == "path":
                     continue
-            if len(paths) == MAX_CSV_ROWS:
-                raise InvalidInput(f"The CSV lists more than {MAX_CSV_ROWS:,} folders; split it into several files")
-            paths.append(path)
+            if len(paths) == settings.max_csv_rows:
+                raise InvalidInput(
+                    f"The CSV lists more than {settings.max_csv_rows:,} folders; split it into several files"
+                )
+            paths.append((number, path))
     except csv.Error as exc:
         raise InvalidInput(f"Invalid CSV: {exc}") from exc
     if not paths:

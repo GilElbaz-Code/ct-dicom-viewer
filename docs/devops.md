@@ -18,7 +18,7 @@
 |---|---|---|
 | DICOM files | Host folder `./data` (or `DATA_DIR`), bind-mounted **read-only** at `/data` in `api` and `worker` | Yours; never modified |
 | PostgreSQL data | Named volume `pgdata` | Survives `docker compose down`; deleted by `down -v` |
-| Schema | `backend/schema.sql`, mounted into `/docker-entrypoint-initdb.d` | Applied once, when `pgdata` is empty; an existing database is upgraded with `backend/migrations/` (see the README) |
+| Schema | `backend/schema.sql`, mounted into `/docker-entrypoint-initdb.d` | Applied once, when `pgdata` is empty. There are no migrations: a schema change needs `down -v`, which deletes indexed series and job history (see the README) |
 | Redis queue | Named volume `redisdata`, append-only file on | Persistence supports restart recovery; PostgreSQL outbox/leases recover work if Redis loses data |
 | Analysis output (sagittal planes) | In PostgreSQL, on the series row | Same as the database |
 
@@ -44,10 +44,10 @@ All services share the compose network and find each other by service name:
 
 I would use GitHub Actions with three parallel jobs on every push and pull request:
 
-1. **backend:** `uv sync --frozen`, `ruff check`, `ruff format --check`, then `pytest` with a PostgreSQL
-   service container and `TEST_DATABASE_URL` set, so the API tests run as well as the unit tests (which use
-   small synthetic DICOM series written with pydicom).
-2. **frontend:** `npm ci` and `npm run build`, which type-checks before bundling.
+1. **backend:** `uv sync --frozen`, `ruff check`, `ruff format --check`, then `pytest` with disposable PostgreSQL
+   and Redis service containers. Set `TEST_DATABASE_URL` and `TEST_REDIS_URL` to exercise the HTTP API,
+   database transactions and queue recovery alongside the synthetic DICOM tests.
+2. **frontend:** `npm ci`, `npm test` and `npm run build`, which type-checks before bundling.
 3. **e2e:** the README's "run it from scratch" on a clean runner. It writes a small synthetic series into
    `data/`, runs `docker compose up --build --wait`, then goes through nginx: indexes the series, waits for the
    job to finish, checks that the thinner-than-1.5 mm query finds it and that a location picks the right slice,
@@ -69,7 +69,7 @@ scales vertically, or becomes a managed service.
 |---|---|---|
 | `worker` | One job at a time per worker. Only one attempt holds a valid PostgreSQL lease; stale attempts cannot commit. Retries can execute a job again, and lease expiry can briefly overlap physical execution. | Each job process has a pool capped at 10 connections. Budget connections across API, workers and relay before increasing replicas; add PgBouncer if needed. Shared storage bandwidth also limits throughput. |
 | `api` | Stateless replicas behind nginx. | PNG rendering uses CPU. Browsers may reuse images for five minutes under `Cache-Control: private, max-age=300`; shared caches must not store them. Requests include `v=updated_at`. A stale request reaching the API gets 409 with `no-store`, triggering a viewer refresh. This does not purge previously cached images. |
-| `relay` | A pass handles up to 100 jobs using batched Redis operations: status lookup followed by enqueueing when needed. Full passes run back to back; otherwise it polls every two seconds. | `FOR UPDATE SKIP LOCKED` separates concurrently selected batches. Delivery can repeat, so worker claims and fencing remain necessary. |
+| `relay` | A pass checks up to 100 pending IDs against the Redis queue list using pipelined `LPOS` calls, then enqueues missing IDs. Full passes run back to back; otherwise it polls every two seconds. | A membership check can scan the queue. Monitor latency as the backlog grows. `FOR UPDATE SKIP LOCKED` separates concurrently selected batches. Delivery can repeat, so worker claims and fencing remain necessary. |
 | `redis` | One primary stores RQ job records and queue IDs with append-only persistence. Replicas can support failover. | If Redis loses data, the durable PostgreSQL outbox republishes queued work and leases recover interrupted attempts. RQ-only history may be lost. Monitor queue depth, memory and persistence health. |
 | `db` | Vertical first. A managed PostgreSQL with a read replica for search. | Sagittal planes (float32, ~700 KB each) in `bytea` move to object storage at about a million series, while "description contains" search already has `pg_trgm` indexes. See the README. |
 

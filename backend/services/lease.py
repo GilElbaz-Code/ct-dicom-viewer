@@ -39,11 +39,19 @@ class Lease:
 
     def _heartbeat(self) -> None:
         interval = min(settings.heartbeat_seconds, settings.lease_seconds / 3)
+        renewed = time.monotonic()  # the claim just set the lease
         while not self.stopped.wait(timeout=interval):
+            started = time.monotonic()  # the database extends the lease from about now, not from when the call returns
             try:
                 if repository.renew_lease(claim=self.claim):
+                    renewed = started
                     continue
-            except Exception:
+                # False: another attempt holds the lease now, so stop at once.
+            except Exception:  # e.g. a pool timeout: the lease is still ours until it expires, so try again
                 logger.exception("Lease renewal failed for job %s", self.claim.job_id)
+                # Retry only if the next try, taking as long as this one did, still ends before the lease expires.
+                now = time.monotonic()
+                if now - renewed + interval + (now - started) < settings.lease_seconds:
+                    continue
             self.lost.set()
             return

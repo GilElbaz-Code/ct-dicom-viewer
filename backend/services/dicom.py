@@ -12,9 +12,11 @@ import pydicom
 from PIL import Image
 from pydicom.dataset import Dataset
 from pydicom.errors import InvalidDicomError
-from pydicom.pixels import apply_modality_lut
+from pydicom.pixels.processing import apply_modality_lut
 
+from core.config import settings
 from core.errors import InvalidInput
+from services.storage import open_slice, series_files
 
 # Every image file must carry the geometry the viewer needs; one without it is reported, not skipped.
 REQUIRED_TAGS = ("SeriesInstanceUID", "ImagePositionPatient", "ImageOrientationPatient", "Rows", "Columns")
@@ -25,14 +27,9 @@ ANCILLARY_SUFFIXES = frozenset(
 )
 ANCILLARY_NAMES = frozenset({"thumbs.db", "desktop.ini"})  # written by file browsers
 
-# Allocation limits. A header can claim any size, so sizes are checked before pixels are decoded or drawn.
-MAX_FRAME_PIXELS = 2048 * 2048  # one decoded slice, Rows x Columns (CT is usually 512 x 512)
-MAX_RENDER_SIDE = 4096  # either side of a PNG after stretching to physical proportions
-
 # The byte format of a stored sagittal plane, kept next to it in series.sagittal_encoding.
-SAGITTAL_ENCODINGS = {
-    "float32le": np.dtype("<f4"),  # every new plane: keeps fractional HU from RescaleSlope/Intercept
-    "int16le": np.dtype("<i2"),  # planes written before float32 (HU truncated to whole numbers)
+SAGITTAL_ENCODINGS: dict[str, np.dtype] = {
+    "float32le": np.dtype("<f4"),  # keeps fractional HU from RescaleSlope/Intercept
 }
 SAGITTAL_ENCODING = "float32le"
 
@@ -75,9 +72,10 @@ def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
     slices: list[tuple[float, Path, SliceHeader]] = []
     first: Dataset | None = None  # series-level tags come from the first image file in name order
     series_uids: set[str] = set()
-    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
+    for path in sorted(series_files(directory=directory)):
         try:
-            ds = pydicom.dcmread(fp=path, stop_before_pixels=True)
+            with open_slice(path=path) as stream:
+                ds = pydicom.dcmread(fp=stream, stop_before_pixels=True)
         except InvalidDicomError:
             if is_ancillary(path=path):
                 continue
@@ -86,10 +84,11 @@ def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
                 f"{path.name} is not a readable DICOM file (empty or truncated?). "
                 f"Besides DICOM, a series folder may hold only {', '.join(sorted(ANCILLARY_SUFFIXES))} files"
             ) from None
-        except (OSError, MemoryError):
+        except (InvalidInput, OSError, MemoryError):
             raise  # storage or memory trouble, not bad data: the job decides whether to retry
         except Exception as exc:
             raise InvalidInput(f"{path.name}: unreadable DICOM header ({type(exc).__name__}: {exc})") from None
+        check_deidentified(ds=ds, name=path.name)
         if not is_image(ds=ds):
             continue  # a DICOM object without pixels: a DICOMDIR, a structured report, ...
         # pydicom returns a truncated file's header without complaint: a dropped end slice would still look regular.
@@ -154,6 +153,16 @@ def is_ancillary(*, path: Path) -> bool:
     return path.suffix.lower() in ANCILLARY_SUFFIXES or name in ANCILLARY_NAMES or name.startswith(".")
 
 
+def check_deidentified(*, ds: Dataset, name: str) -> None:
+    """Upstream anonymization is assumed, so absent tags pass; only a file that says it still holds PHI is refused."""
+    if str(ds.get("PatientIdentityRemoved", "")).strip().upper() == "NO":
+        raise InvalidInput(f"{name} is not de-identified (PatientIdentityRemoved is NO); anonymize the series first")
+    if str(ds.get("BurnedInAnnotation", "")).strip().upper() == "YES":
+        raise InvalidInput(
+            f"{name} has patient details burned into the pixels (BurnedInAnnotation is YES); anonymize it first"
+        )
+
+
 def is_image(*, ds: Dataset) -> bool:
     """Image instances must be complete slices. A file whose SOP class is unreadable counts as a broken image."""
     sop_class = ds.get("SOPClassUID") or ds.file_meta.get("MediaStorageSOPClassUID")
@@ -174,6 +183,9 @@ def validate_geometry(*, info: SeriesInfo) -> None:
     if spacing.shape != (2,) or not np.all(np.isfinite(spacing)) or np.any(spacing <= 0):
         raise InvalidInput("Pixel spacing must contain two positive finite values")
     check_frame_size(rows=info.rows, columns=info.columns)  # every slice is checked to match below
+    row_mm, column_mm = spacing.tolist()
+    axial_size(rows=info.rows, columns=info.columns, row_mm=row_mm, column_mm=column_mm)
+    sagittal_size(rows=info.rows, slices=len(positions), slice_mm=info.slice_spacing, row_mm=row_mm)
     origin = None
     for header in info.headers:
         orientation = np.asarray(header.orientation, dtype=float)
@@ -199,16 +211,21 @@ def validate_geometry(*, info: SeriesInfo) -> None:
 
 def check_frame_size(rows: int, columns: int) -> None:
     # Each side is bounded too: a 65535 x 64 slice fits the pixel count but could never be drawn.
-    if not (0 < rows <= MAX_RENDER_SIDE and 0 < columns <= MAX_RENDER_SIDE and rows * columns <= MAX_FRAME_PIXELS):
+    if not (
+        0 < rows <= settings.max_render_side
+        and 0 < columns <= settings.max_render_side
+        and rows * columns <= settings.max_frame_pixels
+    ):
         raise InvalidInput(
             f"Images of {rows} x {columns} pixels are not supported "
-            f"(at most {MAX_FRAME_PIXELS:,} pixels per slice and {MAX_RENDER_SIDE} per side)"
+            f"(at most {settings.max_frame_pixels:,} pixels per slice and {settings.max_render_side} per side)"
         )
 
 
 def load_hu(path: str) -> np.ndarray:
     """One slice in Hounsfield units (RescaleSlope and RescaleIntercept applied)."""
-    ds = pydicom.dcmread(fp=path)  # reads the pixel bytes; decoding waits for .pixel_array
+    with open_slice(path=Path(path)) as stream:
+        ds = pydicom.dcmread(fp=stream)
     check_frame_size(rows=int(ds.Rows), columns=int(ds.Columns))
     if int(ds.get("NumberOfFrames", 1)) != 1:
         raise InvalidInput("The viewer supports single-frame CT images only")
@@ -238,23 +255,29 @@ def sagittal(files: list[str], rows: int, columns: int, *, check: Callable[[], N
 
 
 def decode_plane(data: bytes, encoding: str | None, num_slices: int, rows: int) -> np.ndarray:
-    """A stored sagittal plane, read in the format it was written in (never old int16 bytes as float32)."""
+    """A stored sagittal plane, read in the format recorded next to it."""
     dtype = SAGITTAL_ENCODINGS.get(encoding or "")
     if dtype is None or len(data) != num_slices * rows * dtype.itemsize:
         raise InvalidInput("The stored sagittal plane is unreadable; index the series again")
     return np.frombuffer(data, dtype=dtype).reshape(num_slices, rows)
 
 
+def axial_size(*, rows: int, columns: int, row_mm: float, column_mm: float) -> tuple[int, int]:
+    return render_size(width=columns * column_mm / row_mm, height=rows)
+
+
+def sagittal_size(*, rows: int, slices: int, slice_mm: float, row_mm: float) -> tuple[int, int]:
+    return render_size(width=rows, height=slices * slice_mm / row_mm)
+
+
 def render_size(width: float, height: float) -> tuple[int, int]:
-    """(width, height) in pixels of an image drawn to physical proportions, checked before Pillow allocates it."""
-    if not (isfinite(width) and isfinite(height)):
-        raise InvalidInput("The pixel or slice spacing gives the image no finite size")
-    size = (round(width), round(height))
-    if not all(1 <= side <= MAX_RENDER_SIDE for side in size):
-        raise InvalidInput(
-            f"Drawn to scale the image would be {size[0]} x {size[1]} pixels; at most {MAX_RENDER_SIDE} per side "
-            "and at least 1 are supported (extreme pixel or slice spacing?)"
-        )
+    """Fit both dimensions to the PNG limit with one scale factor, preserving physical proportions."""
+    if not (isfinite(width) and isfinite(height) and width > 0 and height > 0):
+        raise InvalidInput("The pixel or slice spacing gives the image no finite positive size")
+    scale = min(1.0, settings.max_render_side / max(width, height))
+    size = (round(width * scale), round(height * scale))
+    if min(size) < 1:
+        raise InvalidInput("The physical aspect ratio gives the image a side smaller than one pixel")
     return size
 
 

@@ -5,16 +5,27 @@ from datetime import datetime
 from math import isfinite
 
 from core.errors import Conflict, InvalidInput, NotFound
+from core.logger import logger
 from core.types import AxialRecord, LocatedRecord, PositionRecord, SagittalRecord, SeriesRecord
 from db import repository
 from services import dicom
 
 
 def search(
-    max_slice_thickness: float | None, description: str | None, before_id: int | None, limit: int
+    max_slice_thickness: float | None,
+    description: str | None,
+    study_description: str | None,
+    per_study: bool,
+    before_id: int | None,
+    limit: int,
 ) -> list[SeriesRecord]:
     return repository.search_series(
-        max_slice_thickness=max_slice_thickness, description=description, before_id=before_id, limit=limit
+        max_slice_thickness=max_slice_thickness,
+        description=description,
+        study_description=study_description,
+        per_study=per_study,
+        before_id=before_id,
+        limit=limit,
     )
 
 
@@ -35,6 +46,7 @@ def locate(z_positions: list[float], slice_spacing: float, z: float | None, inde
         raise InvalidInput("The series has no slice positions")
     last = len(z_positions) - 1
     if index is None:
+        assert z is not None  # exactly one of the two was given (checked above)
         above = bisect_left(z_positions, z)  # ascending: the first slice at or above z
         if above == 0 or above > last:
             index = min(above, last)  # beyond an end: that end slice
@@ -75,13 +87,16 @@ def axial_png(series_id: int, index: int, width: float, level: float, version: d
     if path is None:
         raise NotFound("Slice not found")
     # PixelSpacing is [between rows, between columns] in mm. Keep the rows and stretch the width to match,
-    # so a non-square pixel is not drawn square. Validation guarantees two positive values for analyzed series.
+    # so a non-square pixel is not drawn square.
+    if series["pixel_spacing"] is None:  # validation stores two positive values for every analyzed series
+        raise InvalidInput("The series has no pixel spacing; index it again")
     row_mm, column_mm = series["pixel_spacing"]
-    size = dicom.render_size(width=series["columns"] * column_mm / row_mm, height=series["rows"])
+    size = dicom.axial_size(rows=series["rows"], columns=series["columns"], row_mm=row_mm, column_mm=column_mm)
     try:
         return dicom.window_png(hu=dicom.load_hu(path=path), width=width, level=level, size=size)
     except FileNotFoundError:
-        raise NotFound(f"The slice file is gone: {path}") from None
+        logger.warning("Slice file missing for series %s: %s", series_id, path)
+        raise NotFound("The slice file is no longer in the data directory; index the series again") from None
 
 
 def sagittal_png(series_id: int, width: float, level: float, version: datetime | None) -> bytes:
@@ -90,7 +105,9 @@ def sagittal_png(series_id: int, width: float, level: float, version: datetime |
         raise InvalidInput("Analysis is not available; check the series job for its status and reason")
     # Stretch the slice axis to true physical proportions: one image row per pixel-spacing millimetre.
     mm_per_pixel = row["pixel_spacing"][0] if row["pixel_spacing"] else 1.0
-    size = dicom.render_size(width=row["rows"], height=row["num_slices"] * row["slice_spacing"] / mm_per_pixel)
+    size = dicom.sagittal_size(
+        rows=row["rows"], slices=row["num_slices"], slice_mm=row["slice_spacing"], row_mm=mm_per_pixel
+    )
     plane = dicom.decode_plane(
         data=row["sagittal"], encoding=row["sagittal_encoding"], num_slices=row["num_slices"], rows=row["rows"]
     )

@@ -5,26 +5,22 @@ No Redis or worker: `submit` publishes the due outbox rows and runs each job in 
 """
 
 import io
-import os
-from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from core.config import settings
-from core.errors import LeaseLost
+from core.errors import InvalidInput, LeaseLost
 from db import dispatch, repository
-from db.pool import close_pool, pool
+from db.pool import pool
 from main import app
 from services import dicom, ingest
-from tests.conftest import write_slice
+from tests.conftest import expire, make_due, needs_database, write_slice
 
-DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
-pytestmark = pytest.mark.skipif(not DATABASE_URL, reason="set TEST_DATABASE_URL to a disposable PostgreSQL database")
+pytestmark = needs_database
 
 
 def submit(client, path, **kwargs):
@@ -37,15 +33,8 @@ def submit(client, path, **kwargs):
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "database_url", DATABASE_URL)
-    monkeypatch.setattr(settings, "data_dir", tmp_path)
-    close_pool()
-    with pool().connection() as conn:
-        conn.execute("DROP TABLE IF EXISTS job_outbox, jobs, series CASCADE")
-        conn.execute((Path(__file__).parents[1] / "schema.sql").read_text())
-    yield TestClient(app)
-    close_pool()
+def client(database):
+    return TestClient(app)
 
 
 def test_index_search_and_view_a_series(client, make_series):
@@ -71,11 +60,34 @@ def test_index_search_and_view_a_series(client, make_series):
     assert client.get(f"/api/series/{series_id}/locate").status_code == 422
 
 
+def test_study_description_search_can_return_one_row_per_study(client, make_series):
+    for i in range(3):  # three series of one study ("CHEST"), each indexed by its own job
+        make_series(f"s{i}", n=2, series_uid=f"1.2.826.0.1.1.{i}")
+        submit(client, "/api/jobs", json={"path": f"s{i}"})
+    every = client.get("/api/series", params={"study_description": "ches"}).json()
+    assert len(every) == 3
+    assert client.get("/api/series", params={"study_description": "axial"}).json() == []  # series text is not matched
+    [study] = client.get("/api/series", params={"study_description": "ches", "per_study": True}).json()
+    assert study["id"] == every[0]["id"]  # the newest series stands for its study
+    # The cursor applies after the choice: the next page does not bring the study back through an older series.
+    params = {"study_description": "ches", "per_study": True, "before_id": study["id"]}
+    assert client.get("/api/series", params=params).json() == []
+
+
+def test_a_single_folder_is_checked_when_submitted(client):
+    for path, reason in (("missing", "Directory not found: missing"), ("../x", "../x is outside the data directory")):
+        response = client.post("/api/jobs", json={"path": path})
+        assert (response.status_code, response.json()["detail"]) == (400, reason)
+    assert client.get("/api/jobs").json() == []
+
+
 def test_batch_rows_fail_one_by_one_with_a_reason(client, make_series):
     make_series("good")
-    created = submit(client, "/api/batches", files={"file": ("batch.csv", b"path\ngood\nmissing\n../outside\n")}).json()
+    csv = b"path\ngood\n\nmissing\n../outside\n"  # row 3 is blank: rows are numbered as a spreadsheet shows them
+    created = submit(client, "/api/batches", files={"file": ("batch.csv", csv)}).json()
     batch_ids = {job["batch_id"] for job in created}
     assert len(created) == 3 and len(batch_ids) == 1
+    assert [(job["csv_row"], job["path"]) for job in created] == [(2, "good"), (4, "missing"), (5, "../outside")]
 
     by_path = {job["path"]: job for job in client.get("/api/jobs", params={"batch_id": batch_ids.pop()}).json()}
     assert by_path["good"]["status"] == "done"
@@ -87,8 +99,8 @@ def test_batch_rows_fail_one_by_one_with_a_reason(client, make_series):
 def test_analysis_failure_preserves_searchable_metadata(client, make_series, monkeypatch):
     make_series("chest")
 
-    def fail_analysis(**kwargs):
-        raise ValueError("Corrupt pixel data")
+    def fail_analysis(**kwargs):  # dicom.sagittal reports undecodable pixels as InvalidInput
+        raise InvalidInput("Corrupt pixel data")
 
     monkeypatch.setattr(dicom, "sagittal", fail_analysis)
     submit(client, "/api/jobs", json={"path": "chest"})
@@ -105,19 +117,37 @@ def test_analysis_failure_preserves_searchable_metadata(client, make_series, mon
         assert "Analysis is not available" in response.json()["detail"]
 
 
-def expire(job_id):
-    with pool().connection() as conn:
-        conn.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
+def test_tall_volume_serves_a_proportionally_scaled_sagittal(client, make_series, monkeypatch):
+    make_series("tall", n=8, step=3.0)
+    monkeypatch.setattr(settings, "max_render_side", 24)
+    submit(client, "/api/jobs", json={"path": "tall"})
+    [job] = client.get("/api/jobs").json()
+    assert job["status"] == "done"
+    for view, size in (("sagittal", (4, 24)), ("axial/0", (8, 8))):
+        response = client.get(f"/api/series/{job['series_id']}/{view}")
+        assert response.status_code == 200
+        with Image.open(io.BytesIO(response.content)) as image:
+            assert image.size == size
 
 
-def make_due(job_id):
-    with pool().connection() as conn:
-        conn.execute(
-            "UPDATE job_outbox SET next_dispatch_at = now() - interval '1 second' WHERE job_id = %s", (job_id,)
-        )
+def test_a_retried_batch_upload_creates_its_jobs_once(client, make_series):
+    make_series("good")
+    batch_id = str(uuid4())
+    upload = {"files": {"file": ("batch.csv", b"good\nmissing\n")}, "data": {"batch_id": batch_id}}
+    first = submit(client, "/api/batches", **upload).json()
+    again = submit(client, "/api/batches", **upload)  # e.g. the response was lost and the browser sent it again
+    assert again.status_code == 201
+    assert [job["id"] for job in again.json()] == [job["id"] for job in first]
+    jobs = client.get("/api/jobs", params={"batch_id": batch_id}).json()
+    # Not dispatched again by the retry: each job ran once.
+    assert sorted((job["csv_row"], job["status"], job["attempt_count"]) for job in jobs) == [
+        (1, "done", 1),
+        (2, "failed", 1),
+    ]
 
 
-def test_expired_attempt_cannot_write_after_recovery(client):
+def test_expired_attempt_cannot_write_after_recovery(client, make_series):
+    make_series("chest")
     job_id = client.post("/api/jobs", json={"path": "chest"}).json()["id"]
     stale = repository.claim_job(job_id=job_id, token=uuid4())
     expire(job_id)
@@ -182,30 +212,3 @@ def test_fractional_hu_survive_storage_and_match_the_axial_window(client, tmp_pa
     for url in (f"/api/series/{series_id}/axial/1", f"/api/series/{series_id}/sagittal"):
         pixels = np.array(Image.open(io.BytesIO(client.get(url, params=window).content)))
         assert set(pixels.ravel().tolist()) == {191}
-
-
-def test_the_migration_keeps_int16_planes_of_an_older_database_readable(client, make_series):
-    make_series("chest", n=3)
-    submit(client, "/api/jobs", json={"path": "chest"})
-    [series] = client.get("/api/series").json()
-    url = f"/api/series/{series['id']}/sagittal"
-    expected = client.get(url).content
-    with pool().connection() as conn:  # turn the row into what an older version wrote: int16 HU, no encoding column
-        plane = conn.execute("SELECT sagittal FROM series").fetchone()["sagittal"]
-        old_bytes = np.frombuffer(plane, dtype="<f4").astype("<i2").tobytes()
-        conn.execute("ALTER TABLE series DROP COLUMN sagittal_encoding")
-        conn.execute("UPDATE series SET sagittal = %s", (old_bytes,))
-    migration = (Path(__file__).parents[1] / "migrations" / "001_sagittal_encoding.sql").read_text()
-    with psycopg.connect(DATABASE_URL, autocommit=True) as conn:  # the script has its own BEGIN and COMMIT
-        conn.execute(migration)
-        conn.execute(migration)  # running it twice changes nothing
-    with pool().connection() as conn:
-        row = conn.execute("SELECT sagittal, sagittal_encoding FROM series").fetchone()
-    assert (bytes(row["sagittal"]), row["sagittal_encoding"]) == (old_bytes, "int16le")
-    assert client.get(url).content == expected  # the synthetic HU are whole numbers, so nothing was lost
-
-    with pytest.raises(psycopg.errors.CheckViolation), pool().connection() as conn:  # rolled back, then caught
-        conn.execute("UPDATE series SET sagittal_encoding = NULL")  # a plane without its format is refused
-    submit(client, "/api/jobs", json={"path": "chest"})  # indexing again writes float32
-    with pool().connection() as conn:
-        assert conn.execute("SELECT sagittal_encoding FROM series").fetchone()["sagittal_encoding"] == "float32le"

@@ -65,8 +65,8 @@ make storage and query measurements essential. What I would change:
   Elasticsearch/OpenSearch only if search
   grows into free text or facets over many header fields.
 * Split studies into their own table and keep extra header fields in an indexed JSONB column, so new query fields
-  need no migration. Add automated migration version tracking (for example Alembic) around the existing
-  numbered SQL migration approach.
+  need no schema change. Today a schema change needs a fresh database volume; at that scale it needs versioned
+  migrations (for example Alembic).
 * Partition or archive the `jobs` table by month; put PgBouncer in front and a read replica behind the search page.
 * For population-level analytics, export to Parquet nightly and query it with DuckDB.
 
@@ -84,7 +84,7 @@ that analysis is unavailable. A series that was already analyzed keeps its previ
 re-analysis succeeds, so a failed or concurrent re-index never pairs new slice files with an old plane. A
 problem with the data fails the job at once, with the reason: documents, pictures and system files next to the
 slices are skipped, but any other unreadable file, or an image missing its position tags, fails the series and
-is named. Database errors, a killed job process and a dead
+is named. Database and storage I/O errors, a killed job process and a dead
 worker are retried twice before the job fails with the reason. A job that already finished is skipped if it is
 delivered again ([design.md, *Durability and failures*](docs/design.md#durability-and-failures)). The viewer reads one DICOM
 file per axial image and windows it into a PNG on the server.
@@ -122,10 +122,10 @@ Interactive documentation: **http://localhost:8080/api/docs**.
 | Method and path | Purpose |
 |---|---|
 | `GET /api/directories` | Folders in the data directory |
-| `POST /api/jobs` `{"path": "…"}` | Index one folder |
-| `POST /api/batches` (CSV upload) | Index every folder listed in a CSV; one job per row |
+| `POST /api/jobs` `{"path": "…"}` | Index one folder; a folder outside `data/` or not found gets 400 and no job |
+| `POST /api/batches` (CSV upload, optional form field `batch_id`) | Index every folder listed in a CSV; one job per row |
 | `GET /api/jobs?batch_id=&before_id=&limit=` | Jobs, newest first, with the reason for each failure |
-| `GET /api/series?max_slice_thickness=1.5&description=chest&before_id=&limit=` | Query across studies, newest first |
+| `GET /api/series?max_slice_thickness=1.5&description=chest&study_description=&per_study=&before_id=&limit=` | Query across studies, newest first |
 | `GET /api/series/{id}` | Series metadata |
 | `GET /api/series/{id}/locate?z=…` or `?index=…`, optional `&v=` | Closest slice to a location in mm, or the slice at an index |
 | `GET /api/series/{id}/axial/{index}?window=400&level=40&v=` | Axial slice as PNG |
@@ -140,10 +140,17 @@ PET/CT sample writes 3.27 mm while its slices are 2.5 mm apart.
 **Paging:** both lists return `limit` rows (default 100, at most 500). A shorter page is the last one; otherwise
 pass the last row's `id` as `before_id` for the next page. The UI's *Load older* buttons do this.
 
+**Search:** filters combine with AND. `description` matches the study or the series description,
+`study_description` the study description only (both case-insensitive substrings). `per_study=true` returns one
+row per study, its newest matching series; the UI's *One row per study* box sends it with `study_description`.
+
 **CSV format:** one folder per row in the first column, relative to `data/`; a first row reading `path` is
 skipped. A CSV may hold at most 1 MB and 1,000 data rows (blank rows and the header are not counted). A longer
 one is rejected whole with a 422 before any job is created; split it into several files. The limit is per
 request: it bounds one transaction and response, not the total number of jobs that many requests can queue.
+Rows are checked by their jobs, so a bad row fails alone. Each job's `csv_row` is its row number as a spreadsheet
+shows it (1-based, header and blank rows counted). A client may send its own `batch_id` (a UUID); sending the same
+CSV again with it returns the jobs already created instead of creating them twice. The UI picks one per file.
 
 **Versions (`v`):** `locate`, `axial` and `sagittal` take an optional `v`, the series' `updated_at` as read from
 `GET /api/series/{id}`. Indexing a series again changes `updated_at`. A request whose `v` is no longer the
@@ -152,10 +159,10 @@ viewer never pairs an old slice list with a new image. The version is compared i
 data. Without `v` the current version is served. The UI sends `v` with every request, and on a 409 it reloads
 the series metadata and redraws the viewer for the new version.
 
-**Image limits:** a slice may have at most 2048 × 2048 pixels (`MAX_FRAME_PIXELS`) and 4096 per side, checked from the header before
-any pixels are decoded. A PNG drawn to physical proportions may have 1 to 4096 pixels per side
-(`MAX_RENDER_SIDE`), checked before it is drawn. Series beyond either limit fail analysis, or get a 422 for the
-image, with the reason. Both sample series are 512 × 512, and their sagittal views are 512 × 830 and 512 × 878.
+**Image limits:** a slice may have at most 2048 × 2048 pixels (env `MAX_FRAME_PIXELS`) and 4096 per side, checked from the header before
+any pixels are decoded. Both views preserve physical proportions and scale down to fit `MAX_RENDER_SIDE`.
+The worker checks both PNG sizes before marking analysis complete. The job records a reason if either
+view would have a side smaller than one pixel. Both sample series are 512 × 512, and their sagittal views are 512 × 830 and 512 × 878.
 
 ## Development
 
@@ -163,14 +170,16 @@ image, with the reason. Both sample series are 512 × 512, and their sagittal vi
 cd backend
 uv sync                                   # Python 3.13+ and dependencies into .venv
 uv run pytest                             # unit tests
-TEST_DATABASE_URL=postgresql://postgres:pw@localhost:5432/postgres uv run pytest   # + API tests (drops tables!)
+TEST_DATABASE_URL=postgresql://postgres:pw@localhost:5432/postgres uv run pytest   # + API and dispatch tests (drops tables!)
+TEST_REDIS_URL=redis://localhost:6379/9 uv run pytest tests/test_queue.py          # disposable Redis, queue recovery
 uv run ruff check . && uv run ruff format --check .
 uv run uvicorn main:app --reload      # API on :8000 (needs DATABASE_URL, REDIS_URL, DATA_DIR)
-uv run rq worker --job-class services.worker.IngestJob  # worker (Linux/macOS; RQ needs fork)
+uv run rq worker                          # worker (Linux/macOS; RQ needs fork)
 uv run python -m services.relay           # relay: without it jobs stay queued
 
-cd frontend
-npm ci && npm run dev                     # UI on http://localhost:5173, forwards /api to :8000
+cd ../frontend
+npm ci && npm test                        # slice-location regressions (Node 24)
+npm run dev                               # UI on http://localhost:5173, forwards /api to :8000
 ```
 
 | Variable | Default | Meaning |
@@ -179,25 +188,13 @@ npm ci && npm run dev                     # UI on http://localhost:5173, forward
 | `POSTGRES_PASSWORD` | `ctviewer` | Set it in `.env` before the first start (see `.env.example`) |
 | `WEB_PORT` | `8080` | Port of the web app, bound to localhost (the app has no login) |
 
+The backend's limits and timeouts (lease, retries, pool size, CSV and image limits, …) are environment
+variables too, read by `backend/core/config.py`. `.env.example` lists each one with its default; set them in `.env`.
+
 **Troubleshooting.** On Linux the containers run as uid 10001 and need read access to the data
-(`chmod -R a+rX data`). `schema.sql` runs only on an empty database volume: after changing it, recreate the
-volume with `docker compose down -v` (this deletes the indexed metadata, not your DICOM files), or apply the
-matching file in `backend/migrations/` to keep it.
-
-**Upgrading a database created before float32 sagittal planes.** Sagittal planes used to be stored as int16, which
-truncated fractional HU (40.75 became 40). New planes are float32, and each row records its plane's format in
-`series.sagittal_encoding`. The new code needs that column, so migrate before starting it, without deleting
-the volume:
-
-```bash
-docker compose stop worker relay api       # no old worker may write a plane during the change
-docker compose exec -T db psql -v ON_ERROR_STOP=1 -U ctviewer -d ctviewer < backend/migrations/001_sagittal_encoding.sql
-docker compose up --build -d
-```
-
-The migration runs in one transaction and is safe to run again. Existing planes are marked `int16le` and stay
-viewable as they are; they are never read as float32. Their lost fractions come back only by indexing those
-folders again from the DICOM files (Jobs → Index, or a CSV), which replaces each plane with a float32 one.
+(`chmod -R a+rX data`). `schema.sql` runs only on an empty database volume, and there are no migrations: after
+it changes, recreate the volume with `docker compose down -v`. This deletes every indexed series and the job
+history (not your DICOM files); index the folders again afterwards.
 Logs: `docker compose logs -f api worker relay`.
 
 
@@ -207,7 +204,7 @@ Use explicit keyword arguments for application function calls, such as `get_seri
 Keep positional arguments where Python or a third-party API requires them (including the RQ task invocation).
 Services use typed records, the HTTP layer uses Pydantic response models, and SQL stays in the repository.
 Ruff checks imports, common errors and application function annotations; `ruff format` maintains formatting.
-Database failures are retried from PostgreSQL attempt counts; data problems fail the job at once with a readable error.
+Database and storage I/O failures are retried from PostgreSQL attempt counts; data problems fail the job at once with a readable error.
 The API closes its database pool on shutdown.
 
 The current reconstruction supports single-frame MONOCHROME2 CT in standard axial orientation, matching image
@@ -217,7 +214,7 @@ Non-square pixels are drawn to scale in both views.
 
 Limits to know: indexed files are treated as immutable. The axial view reads them when it is shown, so if files
 are replaced in place, re-index the folder (DICOM gives changed instances new UIDs, so this is rare). The sagittal
-view is the middle column only, and one analysis result is kept per series (the latest success). Besides DICOM,
+view is the middle column only, and one analyzed version is kept per series (the last success to commit). Besides DICOM,
 a series folder may hold only documents and pictures (`.txt`, `.md`, `.pdf`, `.csv`, `.json`, `.xml`, `.html`,
 `.jpg`, `.png`, `.gif`, `.bmp`, `.log`) and system files (dotfiles, `Thumbs.db`, `desktop.ini`); DICOM objects
 without pixels, such as a DICOMDIR or a report, are skipped too. Any other file that cannot be read fails the
@@ -227,7 +224,7 @@ See `docs/design.md` for which parts of the full-service design are implemented.
 ## How AI was used
 
 I used Claude Code (Anthropic) for planning and implementation, and Codex (OpenAI) for review,
-documentation corrections and verification, as the brief allows.
+fixes, regression tests and verification, as the brief allows.
 
 * **Planning:** I worked out the design with it: the Part 1 architecture, the database choice and how Part 2 would
   implement a slice of that design.
@@ -236,10 +233,8 @@ documentation corrections and verification, as the brief allows.
   for the logic, `db/` for all SQL), typed records and Pydantic models at the boundaries, keyword arguments, and
   Ruff for linting and formatting. I also made the scope calls. For example, I removed a working MinIO browser
   upload after checking it against the brief, because Part 2 does not ask for it. It stays in the Part 1 design.
-* **Checking:** The retained backend suite passes against a disposable PostgreSQL database (31 parameterized
-  cases from 16 test functions); Ruff and the frontend production build also pass. The API tests run jobs in
-  the test process, so they do not prove Redis or worker crash recovery. Both supplied series passed header
-  and geometry validation, and an indexed sample returned both image views through the running Compose stack.
-  A fresh clone of this repository, started with `docker compose up --build`, indexed both samples from
-  `examples/sample_batch.csv`, reported the failed rows of `examples/batch_with_errors.csv` with their reasons,
-  answered the search queries and served both image views.
+* **Checking:** The backend tests use disposable PostgreSQL and Redis instances. The API tests run jobs in
+  the test process. A separate Redis test removes a pending delivery and verifies that the relay restores it once.
+  A fresh Compose environment indexed both samples from `examples/sample_batch.csv`, reported the failed rows
+  of `examples/batch_with_errors.csv` with their reasons, answered the thickness query and served both image views.
+  A headless Edge check switched between millimetres and index at a midpoint and changed the window preset.
