@@ -12,3 +12,5 @@ dist/
 *.tsbuildinfo
 .idea
 .vscode/
+# Claude Code worktrees: local only
+.claude/worktrees/
