@@ -9,16 +9,13 @@ from core.errors import InvalidInput, LeaseLost
 from core.logger import logger
 from db import repository
 
-HEARTBEAT_JOIN_SECONDS = 5  # how long leaving the lease waits for a renewal in flight
-DEADLINE_SHARE = 0.95  # stop at 95% of JOB_TIMEOUT_SECONDS, so the timeout is still recorded under a valid lease
-
 
 class Lease:
     def __init__(self, *, claim: repository.Claim) -> None:
         self.claim = claim
         self.stopped = Event()
         self.lost = Event()
-        self.deadline = time.monotonic() + settings.job_timeout_seconds * DEADLINE_SHARE
+        self.deadline = time.monotonic() + settings.job_timeout_seconds * settings.deadline_share
         self.thread = Thread(target=self._heartbeat, name=f"lease-{claim.job_id}", daemon=True)
 
     def __enter__(self) -> "Lease":
@@ -29,7 +26,7 @@ class Lease:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> None:
         self.stopped.set()
-        self.thread.join(timeout=HEARTBEAT_JOIN_SECONDS)
+        self.thread.join(timeout=settings.heartbeat_join_seconds)
 
     def check(self) -> None:
         if self.lost.is_set():

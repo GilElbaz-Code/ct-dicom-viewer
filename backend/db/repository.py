@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, LiteralString, cast
 from uuid import UUID
 
 from psycopg import Connection
@@ -29,8 +29,8 @@ SERIES_COLUMNS = """
 
 
 def create_jobs(paths: list[str], batch_id: UUID | None, csv_rows: list[int] | None = None) -> list[JobRecord]:
-    """Jobs and their outbox rows commit together. A batch is idempotent: sending the same batch_id again creates
-    only the rows it does not have yet (UNIQUE (batch_id, csv_row)) and returns the whole batch."""
+    """A committed job is queued: workers claim it from this table. A batch is idempotent: sending the same batch_id
+    again creates only the rows it does not have yet (UNIQUE (batch_id, csv_row)) and returns the whole batch."""
     with pool().connection() as conn:
         created = conn.execute(
             "INSERT INTO jobs (path, batch_id, csv_row) SELECT t.path, %s::uuid, t.csv_row "
@@ -38,8 +38,6 @@ def create_jobs(paths: list[str], batch_id: UUID | None, csv_rows: list[int] | N
             f"ORDER BY t.n ON CONFLICT (batch_id, csv_row) DO NOTHING RETURNING {JOB_COLUMNS}",  # ids in CSV order
             (batch_id, paths, csv_rows),  # NULL rows: unnest pads them, so a single job has csv_row NULL
         ).fetchall()
-        # Only new jobs are dispatched: a retried upload must not run the jobs it already created again.
-        conn.execute("INSERT INTO job_outbox(job_id) SELECT unnest(%s::bigint[])", ([row["id"] for row in created],))
         if batch_id is None:
             return cast(list[JobRecord], created)
         rows = conn.execute(
@@ -50,7 +48,7 @@ def create_jobs(paths: list[str], batch_id: UUID | None, csv_rows: list[int] | N
 
 def list_jobs(batch_id: UUID | None, before_id: int | None, limit: int) -> list[JobRecord]:
     """Newest first. Keyset pagination: the next page starts below the last id seen, so rows never shift."""
-    filters = {"batch_id = %(batch)s": batch_id, "id < %(before)s": before_id}
+    filters: dict[LiteralString, object] = {"batch_id = %(batch)s": batch_id, "id < %(before)s": before_id}
     with pool().connection() as conn:
         rows = conn.execute(
             f"SELECT {JOB_COLUMNS} FROM jobs WHERE {where(filters)} ORDER BY id DESC LIMIT %(limit)s",
@@ -59,7 +57,7 @@ def list_jobs(batch_id: UUID | None, before_id: int | None, limit: int) -> list[
         return cast(list[JobRecord], rows)
 
 
-def where(filters: Mapping[str, object]) -> str:
+def where(filters: Mapping[LiteralString, object]) -> LiteralString:
     """AND the constant SQL conditions whose value is given. Each query plan then fits the filters actually used,
     where `(%s IS NULL OR col = %s)` would leave psycopg's prepared (generic) plan unable to use the indexes."""
     return " AND ".join(condition for condition, value in filters.items() if value is not None) or "TRUE"
@@ -72,26 +70,25 @@ class Claim:
     path: str
 
 
-def claim_job(*, job_id: int, token: UUID) -> Claim | None:
-    """Only a queued job can start. Recovery, not delivery, requeues expired attempts."""
+def claim_next(*, token: UUID) -> Claim | None:
+    """Start the oldest due queued job. SKIP LOCKED: workers never wait for each other or take the same job.
+    Recovery, not claiming, requeues expired attempts."""
     with pool().connection() as conn:
         row = conn.execute(
             "UPDATE jobs SET status = 'running', stage = 'headers', attempt_count = attempt_count + 1, "
             "attempt_token = %(token)s, attempt_started_at = clock_timestamp(), "
             # The lease never outlives the hard deadline, so an expired lease alone signals every interrupted attempt.
             "lease_expires_at = clock_timestamp() + least(%(lease)s, %(timeout)s) * interval '1 second', error = NULL "
-            "WHERE id = %(id)s AND status = 'queued' AND attempt_count < %(max)s "
-            "AND EXISTS (SELECT 1 FROM job_outbox WHERE job_id = jobs.id AND "
-            "(published_at IS NOT NULL OR next_dispatch_at <= clock_timestamp())) RETURNING path",
+            "WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= clock_timestamp() "
+            "AND attempt_count < %(max)s ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, path",
             {
-                "id": job_id,
                 "token": token,
                 "lease": settings.lease_seconds,
                 "timeout": settings.job_timeout_seconds,
                 "max": settings.max_attempts,
             },
         ).fetchone()
-    return Claim(job_id=job_id, token=token, path=row["path"]) if row else None
+    return Claim(job_id=row["id"], token=token, path=row["path"]) if row else None
 
 
 def require_lease(*, conn: Connection[DictRow], claim: Claim) -> None:
@@ -133,28 +130,24 @@ def finish_failed_attempt(*, claim: Claim, error: str, retryable: bool) -> None:
 
 def settle_attempts(*, conn: Connection[DictRow], job_ids: list[int], error: str, retryable: bool) -> None:
     """End failed attempts in one statement: a retryable failure is requeued with exponential backoff until
-    MAX_ATTEMPTS, anything else fails the job. A job that can no longer run leaves the outbox."""
+    MAX_ATTEMPTS, anything else fails the job."""
     conn.execute(
         """
         WITH target AS (
             SELECT id, attempt_count, %(retryable)s AND attempt_count < %(max)s AS retry
             FROM jobs WHERE id = ANY(%(ids)s)
-        ), settled AS (
-            UPDATE jobs j SET
-                status = CASE WHEN t.retry THEN 'queued' ELSE 'failed' END,
-                error = CASE WHEN %(retryable)s AND NOT t.retry
-                             THEN format('Gave up after %%s attempts: %%s', t.attempt_count, %(error)s::text)
-                             ELSE %(error)s::text END,
-                attempt_token = NULL, lease_expires_at = NULL,
-                finished_at = CASE WHEN t.retry THEN NULL ELSE clock_timestamp() END
-            FROM target t WHERE j.id = t.id
-            RETURNING j.id, t.retry, t.attempt_count
-        ), finished AS (
-            DELETE FROM job_outbox o USING settled s WHERE o.job_id = s.id AND NOT s.retry
         )
-        UPDATE job_outbox o SET published_at = NULL, next_dispatch_at = clock_timestamp()
-            + %(delay)s * power(2, s.attempt_count - 1) * interval '1 second'
-        FROM settled s WHERE o.job_id = s.id AND s.retry
+        UPDATE jobs j SET
+            status = CASE WHEN t.retry THEN 'queued' ELSE 'failed' END,
+            error = CASE WHEN %(retryable)s AND NOT t.retry
+                         THEN format('Gave up after %%s attempts: %%s', t.attempt_count, %(error)s::text)
+                         ELSE %(error)s::text END,
+            attempt_token = NULL, lease_expires_at = NULL,
+            finished_at = CASE WHEN t.retry THEN NULL ELSE clock_timestamp() END,
+            run_after = CASE WHEN t.retry
+                             THEN clock_timestamp() + %(delay)s * power(2, t.attempt_count - 1) * interval '1 second'
+                             ELSE j.run_after END
+        FROM target t WHERE j.id = t.id
         """,
         {
             "ids": job_ids,
@@ -218,7 +211,6 @@ def save_analysis_and_finish_job(*, claim: Claim, series: dict[str, Any], sagitt
             "attempt_token = NULL, lease_expires_at = NULL WHERE id = %s",
             (series_id, claim.job_id),
         )
-        conn.execute("DELETE FROM job_outbox WHERE job_id = %s", (claim.job_id,))  # done: nothing left to dispatch
 
 
 # --- series -------------------------------------------------------------------------------------
@@ -236,7 +228,7 @@ def search_series(
 
     per_study: one row per study, its newest matching series. The page cursor (before_id) applies after that
     choice, so a later page never shows a study again through an older series of it."""
-    filters = {
+    filters: dict[LiteralString, object] = {
         "slice_thickness < %(thickness)s": max_slice_thickness,
         "(study_description ILIKE %(pattern)s OR series_description ILIKE %(pattern)s)": description,
         "study_description ILIKE %(study_pattern)s": study_description,

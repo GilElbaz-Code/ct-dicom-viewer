@@ -1,12 +1,11 @@
-"""The background job, run by the RQ worker: read a DICOM directory, analyze it, save the results.
+"""The background job, run by the worker in a process of its own: read a DICOM directory, analyze it, save the results.
 
 Problems with the data fail the job at once: another attempt would fail the same way. Database and storage
-outages are retryable; PostgreSQL counts attempts and the relay re-dispatches them or recovers the expired lease.
+outages are retryable; PostgreSQL counts attempts and schedules the retry, or a worker recovers the expired lease.
 """
 
 from dataclasses import fields
 from pathlib import Path
-from uuid import uuid4
 
 from psycopg import InterfaceError, OperationalError
 from psycopg_pool import PoolTimeout
@@ -19,10 +18,8 @@ from services import dicom
 from services.lease import Lease
 
 
-def run(job_id: int) -> None:
-    claim = repository.claim_job(job_id=job_id, token=uuid4())
-    if claim is None:
-        return
+def run(claim: repository.Claim) -> None:
+    job_id = claim.job_id
     with Lease(claim=claim) as lease:
         stage = "reading headers"
         try:
@@ -53,7 +50,7 @@ def run(job_id: int) -> None:
                 repository.finish_failed_attempt(claim=claim, error=error, retryable=retryable)
             except LeaseLost:
                 logger.warning("Failure from stale attempt ignored for job %s", job_id)
-            # If PostgreSQL is unavailable, let the exception propagate. The relay recovers the lease later.
+            # If PostgreSQL is unavailable, let the exception propagate. A worker recovers the lease later.
 
 
 # Missing or forbidden files stay missing on the next attempt; other OS errors (EIO, a stale NFS handle) may pass.

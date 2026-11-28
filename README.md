@@ -8,7 +8,7 @@ and view any series as an axial slice at a chosen location next to a sagittal vi
 | Part | Where |
 |---|---|
 | 1. System design | [`docs/design.md`](docs/design.md) |
-| 2. Implementation | [`backend/`](backend) (FastAPI, RQ worker, `schema.sql`), [`frontend/`](frontend) (React + Mantine), [`docker-compose.yml`](docker-compose.yml) |
+| 2. Implementation | [`backend/`](backend) (FastAPI, worker, `schema.sql`), [`frontend/`](frontend) (React + Mantine), [`docker-compose.yml`](docker-compose.yml) |
 | 3. Docker and DevOps | [`docs/devops.md`](docs/devops.md) |
 
 ![Viewer: axial slice, sagittal view with the slice marked, series details](docs/images/viewer.png)
@@ -52,8 +52,9 @@ More workers process more series at once: `docker compose up -d --scale worker=6
 Several processes write at the same time (the API creates jobs, every worker saves results), while researchers
 query. PostgreSQL handles concurrent writers natively; SQLite serializes all writes and DuckDB allows one writing
 process. It also gives arrays (slice positions), `bytea` (the analysis output) and transactions that save a
-series and mark its job done together. The schema is [`backend/schema.sql`](backend/schema.sql), loaded by
-Postgres when its volume is first created.
+series and mark its job done together. It is also the job queue (`FOR UPDATE SKIP LOCKED`), so a job and its
+place in the queue commit together and no second store is needed. The schema is
+[`backend/schema.sql`](backend/schema.sql), loaded by Postgres when its volume is first created.
 
 **At a million series**, PostgreSQL remains a reasonable metadata index, but stored planes and file arrays
 make storage and query measurements essential. What I would change:
@@ -73,9 +74,9 @@ make storage and query measurements essential. What I would change:
 ## How it works
 
 `web` (nginx) serves the React app and forwards `/api` to `api` (FastAPI). Submitting a folder, or each row of a
-CSV, inserts a row in `jobs` and a row in `job_outbox` in one transaction. The `relay` publishes due outbox rows
-to a Redis queue (and publishes again if a message is lost). An RQ `worker` takes the task, claims the job with a
-renewable lease, reads the DICOM
+CSV, inserts a queued row in `jobs`. That table is also the queue: a `worker` claims the oldest due job with
+`FOR UPDATE SKIP LOCKED` (so two workers never take the same one) and runs it in a process of its own, which it
+kills if it outlives the deadline. The job process renews its lease with a heartbeat while it reads the DICOM
 headers, checks the folder holds one series, and sorts the slices by position. It commits the header metadata
 before validating viewer geometry and reading pixels to build the sagittal plane
 (the "analysis"). A successful analysis saves the headers, the slice file list and the sagittal plane as one
@@ -85,8 +86,8 @@ re-analysis succeeds, so a failed or concurrent re-index never pairs new slice f
 problem with the data fails the job at once, with the reason: documents, pictures and system files next to the
 slices are skipped, but any other unreadable file, or an image missing its position tags, fails the series and
 is named. Database and storage I/O errors, a killed job process and a dead
-worker are retried twice before the job fails with the reason. A job that already finished is skipped if it is
-delivered again ([design.md, *Durability and failures*](docs/design.md#durability-and-failures)). The viewer reads one DICOM
+worker are retried twice before the job fails with the reason. Only a queued job can be claimed, so a finished
+job never runs again ([design.md, *Durability and failures*](docs/design.md#durability-and-failures)). The viewer reads one DICOM
 file per axial image and windows it into a PNG on the server.
 
 The backend has three layers, and each only calls the one below it:
@@ -103,15 +104,15 @@ The backend has three layers, and each only calls the one below it:
 
 | File | What it does |
 |---|---|
-| `backend/schema.sql` | Three tables: `series` (metadata, slice positions, analysis output), `jobs` (status, attempts, lease) and `job_outbox` (dispatch) |
+| `backend/schema.sql` | Two tables: `series` (metadata, slice positions, analysis output) and `jobs` (status, attempts, lease; also the queue) |
 | `backend/services/dicom.py` | Read and validate a folder's headers; HU conversion; sagittal; window/level to PNG |
-| `backend/services/ingest.py` | The background job: claim (skips duplicates) → path check → headers → sagittal → save |
-| `backend/services/jobs.py` | Submit folders or a CSV; `publish` puts a job ID on RQ (called by the relay) |
-| `backend/services/relay.py`, `backend/db/dispatch.py` | Outbox relay: publish committed jobs, recover expired leases |
+| `backend/services/ingest.py` | The background job, given its claim: path check → headers → sagittal → save |
+| `backend/services/jobs.py` | Submit folders or a CSV: each becomes a queued job |
+| `backend/services/worker.py`, `backend/db/dispatch.py` | Worker loop: recover expired leases, claim the next job, run it in its own process |
 | `backend/db/repository.py` | All SQL |
 | `backend/services/viewer.py` | Closest slice to a location; axial and sagittal PNGs |
 | `backend/api/*.py`, `backend/main.py` | Routes, response models, error → HTTP status (`api/errors.py`) |
-| `docker-compose.yml` | db, redis, api, worker, relay, web |
+| `docker-compose.yml` | db, api, worker, web |
 | `frontend/src/api.ts` | Typed calls to the API |
 | `frontend/src/pages/Viewer.tsx`, `Jobs.tsx`, `Search.tsx` | The three screens |
 
@@ -170,12 +171,10 @@ view would have a side smaller than one pixel. Both sample series are 512 × 512
 cd backend
 uv sync                                   # Python 3.13+ and dependencies into .venv
 uv run pytest                             # unit tests
-TEST_DATABASE_URL=postgresql://postgres:pw@localhost:5432/postgres uv run pytest   # + API and dispatch tests (drops tables!)
-TEST_REDIS_URL=redis://localhost:6379/9 uv run pytest tests/test_queue.py          # disposable Redis, queue recovery
+TEST_DATABASE_URL=postgresql://postgres:pw@localhost:5432/postgres uv run pytest   # + API and queue tests (drops tables!)
 uv run ruff check . && uv run ruff format --check .
-uv run uvicorn main:app --reload      # API on :8000 (needs DATABASE_URL, REDIS_URL, DATA_DIR)
-uv run rq worker                          # worker (Linux/macOS; RQ needs fork)
-uv run python -m services.relay           # relay: without it jobs stay queued
+uv run uvicorn main:app --reload          # API on :8000 (needs DATABASE_URL, DATA_DIR)
+uv run python -m services.worker          # worker: without it jobs stay queued
 
 cd ../frontend
 npm ci && npm test                        # slice-location regressions (Node 24)
@@ -195,13 +194,13 @@ variables too, read by `backend/core/config.py`. `.env.example` lists each one w
 (`chmod -R a+rX data`). `schema.sql` runs only on an empty database volume, and there are no migrations: after
 it changes, recreate the volume with `docker compose down -v`. This deletes every indexed series and the job
 history (not your DICOM files); index the folders again afterwards.
-Logs: `docker compose logs -f api worker relay`.
+Logs: `docker compose logs -f api worker`.
 
 
 ### Backend conventions and supported data
 
 Use explicit keyword arguments for application function calls, such as `get_series(series_id=series_id)`.
-Keep positional arguments where Python or a third-party API requires them (including the RQ task invocation).
+Keep positional arguments where Python or a third-party API requires them.
 Services use typed records, the HTTP layer uses Pydantic response models, and SQL stays in the repository.
 Ruff checks imports, common errors and application function annotations; `ruff format` maintains formatting.
 Database and storage I/O failures are retried from PostgreSQL attempt counts; data problems fail the job at once with a readable error.
@@ -233,8 +232,8 @@ fixes, regression tests and verification, as the brief allows.
   for the logic, `db/` for all SQL), typed records and Pydantic models at the boundaries, keyword arguments, and
   Ruff for linting and formatting. I also made the scope calls. For example, I removed a working MinIO browser
   upload after checking it against the brief, because Part 2 does not ask for it. It stays in the Part 1 design.
-* **Checking:** The backend tests use disposable PostgreSQL and Redis instances. The API tests run jobs in
-  the test process. A separate Redis test removes a pending delivery and verifies that the relay restores it once.
+* **Checking:** The backend tests use a disposable PostgreSQL instance. The API tests run jobs in the test
+  process, and the queue tests check claiming, retries and recovery against the real database.
   A fresh Compose environment indexed both samples from `examples/sample_batch.csv`, reported the failed rows
   of `examples/batch_with_errors.csv` with their reasons, answered the thickness query and served both image views.
   A headless Edge check switched between millimetres and index at a midpoint and changed the window preset.

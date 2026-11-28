@@ -6,13 +6,11 @@ x-backend: &backend
   env_file: [{ path: .env, required: false }]  # backend settings (see .env.example); `environment` below wins
   environment:
     DATABASE_URL: postgresql://ctviewer:${POSTGRES_PASSWORD:-ctviewer}@db:5432/ctviewer
-    REDIS_URL: redis://redis:6379/0
     DATA_DIR: /data
   volumes:
     - ${DATA_DIR:-./data}:/data:ro  # the DICOM library, read-only
   depends_on:
     db: { condition: service_healthy }
-    redis: { condition: service_healthy }
   restart: unless-stopped
 
 services:
@@ -31,16 +29,6 @@ services:
       retries: 20
     restart: unless-stopped
 
-  redis:
-    image: redis:8-alpine
-    command: ["redis-server", "--appendonly", "yes"]  # queued jobs survive a restart
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-    restart: unless-stopped
-
   api:
     <<: *backend
     healthcheck:
@@ -50,13 +38,9 @@ services:
 
   worker:
     <<: *backend
-    command: ["sh", "-c", "exec rq worker --url \"$$REDIS_URL\""]  # $$ is expanded by sh
+    command: ["python", "-m", "services.worker"]  # claims queued jobs from PostgreSQL
     deploy:
       replicas: 2  # two series are processed at the same time
-
-  relay:
-    <<: *backend
-    command: ["python", "-m", "services.relay"]
 
   web:
     build: ./frontend
@@ -69,4 +53,3 @@ services:
 
 volumes:
   pgdata:
-  redisdata:

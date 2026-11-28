@@ -92,7 +92,8 @@ def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
         if not is_image(ds=ds):
             continue  # a DICOM object without pixels: a DICOMDIR, a structured report, ...
         # pydicom returns a truncated file's header without complaint: a dropped end slice would still look regular.
-        if missing := [tag for tag in REQUIRED_TAGS if tag not in ds]:
+        missing = [tag for tag in REQUIRED_TAGS if tag not in ds]
+        if missing:
             raise InvalidInput(f"{path.name} is missing {', '.join(missing)} (truncated or incomplete image?)")
         if first is None:
             first = ds

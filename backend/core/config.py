@@ -8,14 +8,16 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     database_url: str = "postgresql://ctviewer:ctviewer@localhost:5432/ctviewer"
-    redis_url: str = "redis://localhost:6379/0"
     data_dir: Path = Path("/data")  # the DICOM library; every submitted path must be inside it
     lease_seconds: int = Field(default=120, ge=10)
     heartbeat_seconds: int = Field(default=20, ge=1)
+    heartbeat_join_seconds: float = Field(default=5, gt=0)  # leaving a lease waits this long for a renewal in flight
     job_timeout_seconds: int = Field(default=1800, ge=1)
+    # The job stops itself at this share of JOB_TIMEOUT_SECONDS, so the timeout is recorded under a valid lease.
+    deadline_share: float = Field(default=0.95, gt=0, lt=1)
     max_attempts: int = Field(default=3, ge=1)
-    dispatch_interval_seconds: int = Field(default=60, ge=1)
     retry_delay_seconds: int = Field(default=30, ge=1)
+    poll_seconds: float = Field(default=2, gt=0)  # how often an idle worker looks for a due job
 
     # Database pool
     pool_size: int = Field(default=10, ge=1)
@@ -23,12 +25,6 @@ class Settings(BaseSettings):
     # No statement may hang a pooled connection: the slowest is a series upsert with its plane, well under a second.
     statement_timeout_ms: int = Field(default=10000, ge=1)
     lock_timeout_ms: int = Field(default=3000, ge=1)
-
-    # Relay and queue
-    dispatch_batch: int = Field(default=100, ge=1)  # rows per relay pass; a full pass makes the relay go again at once
-    publish_retry_seconds: int = Field(default=5, ge=1)  # wait after a failed publication before trying Redis again
-    relay_poll_seconds: float = Field(default=2, gt=0)  # the pause between passes when there is no backlog
-    redis_timeout_seconds: float = Field(default=3, gt=0)  # a hung Redis fails the relay's pass quickly
 
     # CSV batches. Rows (one job each) bound one request's transaction, response and queue additions; they do not
     # limit how many jobs several requests can queue in total.
