@@ -6,9 +6,6 @@ from core.config import settings
 from db.pool import pool
 from db.repository import settle_attempts
 
-BATCH = 100  # rows per relay pass; a full pass makes the relay go again at once
-PUBLISH_RETRY_SECONDS = 5  # how long a failed publication waits before the relay tries Redis again
-
 
 def publish_due(*, publish: Callable[[list[int]], None]) -> int:
     """Mark a batch published and commit, then publish it to Redis outside the transaction: no lock waits on Redis.
@@ -25,19 +22,19 @@ def publish_due(*, publish: Callable[[list[int]], None]) -> int:
                 "WHERE job_id IN (SELECT o.job_id FROM job_outbox o JOIN jobs j ON j.id = o.job_id "
                 "WHERE j.status = 'queued' AND o.next_dispatch_at <= clock_timestamp() "
                 "ORDER BY o.next_dispatch_at LIMIT %s FOR UPDATE OF o SKIP LOCKED) RETURNING job_id",
-                (settings.dispatch_interval_seconds, BATCH),
+                (settings.dispatch_interval_seconds, settings.dispatch_batch),
             )
         ]
     if not job_ids:
         return 0
     try:
-        publish(job_ids)  # one Redis round trip for the batch: it succeeds or fails as a whole
+        publish(job_ids)
     except Exception as exc:
         with pool().connection() as conn:
             conn.execute(
                 "UPDATE job_outbox SET published_at = NULL, last_error = %s, "
                 "next_dispatch_at = clock_timestamp() + %s * interval '1 second' WHERE job_id = ANY(%s)",
-                (f"{type(exc).__name__}: {exc}", PUBLISH_RETRY_SECONDS, job_ids),
+                (f"{type(exc).__name__}: {exc}", settings.publish_retry_seconds, job_ids),
             )
         return 0
     return len(job_ids)
@@ -52,7 +49,7 @@ def recover_expired() -> int:
             for row in conn.execute(
                 "SELECT id FROM jobs WHERE status = 'running' AND lease_expires_at <= clock_timestamp() "
                 "ORDER BY lease_expires_at LIMIT %s FOR UPDATE SKIP LOCKED",
-                (BATCH,),
+                (settings.dispatch_batch,),
             )
         ]
         if job_ids:

@@ -24,26 +24,33 @@ def run(job_id: int) -> None:
     if claim is None:
         return
     with Lease(claim=claim) as lease:
+        stage = "reading headers"
         try:
             directory = resolve_inside_data_dir(raw=claim.path)
             info = dicom.read_series(directory=directory, validate=False)
             lease.check()
             series = {f.name: getattr(info, f.name) for f in fields(info) if f.name != "headers"}
+            # Stored relative to DATA_DIR, so the library can be mounted elsewhere without re-indexing.
+            series["files"] = [Path(f).relative_to(settings.data_dir.resolve()).as_posix() for f in info.files]
             series["source_path"] = claim.path
+            stage = "saving the series"
             repository.save_series_metadata(claim=claim, series=series)
+            stage = "decoding pixels"
             dicom.validate_geometry(info=info)
             plane = dicom.sagittal(files=info.files, rows=info.rows, columns=info.columns, check=lease.check)
             lease.check()
+            stage = "saving the analysis"
             repository.save_analysis_and_finish_job(
                 claim=claim, series=series, sagittal=plane.tobytes(), encoding=dicom.SAGITTAL_ENCODING
             )
         except LeaseLost:
             logger.warning("Discarding stale attempt for job %s", job_id)
         except Exception as exc:
-            logger.exception("Processing failed for job %s", job_id)
+            logger.exception("Processing failed for job %s while %s", job_id, stage)
             retryable = is_transient(exc=exc)
             try:
-                repository.finish_failed_attempt(claim=claim, error=describe(exc=exc), retryable=retryable)
+                error = describe(exc=exc, stage=stage, job_id=job_id)
+                repository.finish_failed_attempt(claim=claim, error=error, retryable=retryable)
             except LeaseLost:
                 logger.warning("Failure from stale attempt ignored for job %s", job_id)
             # If PostgreSQL is unavailable, let the exception propagate. The relay recovers the lease later.
@@ -60,9 +67,14 @@ def is_transient(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and not isinstance(exc, PERMANENT_OS_ERRORS)
 
 
-def describe(exc: BaseException) -> str:
-    """Our own errors are written for users; anything else is shown with its type."""
-    return str(exc) if isinstance(exc, InvalidInput) else f"{type(exc).__name__}: {exc}"
+def describe(exc: BaseException, stage: str, job_id: int) -> str:
+    """Our own errors are written for users; anything else may hold paths or header values, so it stays in the log."""
+    if isinstance(exc, InvalidInput):
+        return str(exc)
+    if isinstance(exc, PermissionError):
+        name = Path(exc.filename).name if exc.filename else "the series directory"
+        return f"Permission denied while {stage}: {name}"
+    return f"Unexpected error while {stage}; see the worker log for job {job_id}"
 
 
 def resolve_inside_data_dir(raw: str) -> Path:

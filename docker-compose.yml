@@ -3,6 +3,7 @@ name: ct-viewer
 x-backend: &backend
   build: ./backend
   image: ct-viewer-backend
+  env_file: [{ path: .env, required: false }]  # backend settings (see .env.example); `environment` below wins
   environment:
     DATABASE_URL: postgresql://ctviewer:${POSTGRES_PASSWORD:-ctviewer}@db:5432/ctviewer
     REDIS_URL: redis://redis:6379/0
@@ -49,7 +50,7 @@ services:
 
   worker:
     <<: *backend
-    command: ["sh", "-c", "exec rq worker --job-class services.worker.IngestJob --url \"$$REDIS_URL\""]  # $$ is expanded by sh
+    command: ["sh", "-c", "exec rq worker --url \"$$REDIS_URL\""]  # $$ is expanded by sh
     deploy:
       replicas: 2  # two series are processed at the same time
 

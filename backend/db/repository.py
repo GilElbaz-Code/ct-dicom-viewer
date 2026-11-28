@@ -1,8 +1,9 @@
 """Every SQL statement of the app. Each function is one transaction: `with pool().connection()` commits on exit."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from psycopg import Connection
@@ -13,7 +14,7 @@ from core.errors import LeaseLost
 from core.types import AxialRecord, JobRecord, PositionRecord, SagittalRecord, SeriesRecord
 from db.pool import pool
 
-JOB_COLUMNS = "id, path, batch_id, status, error, series_id, created_at, finished_at, attempt_count, stage"
+JOB_COLUMNS = "id, path, batch_id, csv_row, status, error, series_id, created_at, finished_at, attempt_count, stage"
 
 # Everything the API shows about a series. The big columns (files, sagittal) are only read where needed.
 SERIES_COLUMNS = """
@@ -27,31 +28,38 @@ SERIES_COLUMNS = """
 # --- jobs ---------------------------------------------------------------------------------------
 
 
-def create_jobs(paths: list[str], batch_id: UUID | None) -> list[JobRecord]:
-    """Jobs and their outbox rows commit together."""
+def create_jobs(paths: list[str], batch_id: UUID | None, csv_rows: list[int] | None = None) -> list[JobRecord]:
+    """Jobs and their outbox rows commit together. A batch is idempotent: sending the same batch_id again creates
+    only the rows it does not have yet (UNIQUE (batch_id, csv_row)) and returns the whole batch."""
     with pool().connection() as conn:
-        rows = conn.execute(
-            f"INSERT INTO jobs (path, batch_id) SELECT unnest(%s::text[]), %s RETURNING {JOB_COLUMNS}",
-            (paths, batch_id),
+        created = conn.execute(
+            "INSERT INTO jobs (path, batch_id, csv_row) SELECT t.path, %s::uuid, t.csv_row "
+            "FROM unnest(%s::text[], %s::int[]) WITH ORDINALITY AS t(path, csv_row, n) "
+            f"ORDER BY t.n ON CONFLICT (batch_id, csv_row) DO NOTHING RETURNING {JOB_COLUMNS}",  # ids in CSV order
+            (batch_id, paths, csv_rows),  # NULL rows: unnest pads them, so a single job has csv_row NULL
         ).fetchall()
-        conn.execute(
-            "INSERT INTO job_outbox(job_id) SELECT unnest(%s::bigint[])",
-            ([row["id"] for row in rows],),
-        )
-        return rows
+        # Only new jobs are dispatched: a retried upload must not run the jobs it already created again.
+        conn.execute("INSERT INTO job_outbox(job_id) SELECT unnest(%s::bigint[])", ([row["id"] for row in created],))
+        if batch_id is None:
+            return cast(list[JobRecord], created)
+        rows = conn.execute(
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE batch_id = %s ORDER BY csv_row", (batch_id,)
+        ).fetchall()
+        return cast(list[JobRecord], rows)
 
 
 def list_jobs(batch_id: UUID | None, before_id: int | None, limit: int) -> list[JobRecord]:
     """Newest first. Keyset pagination: the next page starts below the last id seen, so rows never shift."""
     filters = {"batch_id = %(batch)s": batch_id, "id < %(before)s": before_id}
     with pool().connection() as conn:
-        return conn.execute(
+        rows = conn.execute(
             f"SELECT {JOB_COLUMNS} FROM jobs WHERE {where(filters)} ORDER BY id DESC LIMIT %(limit)s",
             {"batch": batch_id, "before": before_id, "limit": limit},
         ).fetchall()
+        return cast(list[JobRecord], rows)
 
 
-def where(filters: dict[str, object]) -> str:
+def where(filters: Mapping[str, object]) -> str:
     """AND the constant SQL conditions whose value is given. Each query plan then fits the filters actually used,
     where `(%s IS NULL OR col = %s)` would leave psycopg's prepared (generic) plan unable to use the indexes."""
     return " AND ".join(condition for condition, value in filters.items() if value is not None) or "TRUE"
@@ -177,6 +185,7 @@ def upsert_series(*, conn: Connection[DictRow], series: dict[str, Any], replace_
     ).fetchone()
     if row is None:  # an analyzed version stays whole until a successful analysis replaces it
         row = conn.execute("SELECT id FROM series WHERE series_uid = %s", (series["series_uid"],)).fetchone()
+    assert row is not None  # the conflicting row exists, and series rows are never deleted
     return row["id"]
 
 
@@ -216,24 +225,39 @@ def save_analysis_and_finish_job(*, claim: Claim, series: dict[str, Any], sagitt
 
 
 def search_series(
-    max_slice_thickness: float | None, description: str | None, before_id: int | None, limit: int
+    max_slice_thickness: float | None,
+    description: str | None,
+    study_description: str | None,
+    per_study: bool,
+    before_id: int | None,
+    limit: int,
 ) -> list[SeriesRecord]:
-    """E.g. every series thinner than 1.5 mm, or every study whose description contains a word. Newest first."""
+    """E.g. every series thinner than 1.5 mm, or every study whose description contains a word. Newest first.
+
+    per_study: one row per study, its newest matching series. The page cursor (before_id) applies after that
+    choice, so a later page never shows a study again through an older series of it."""
     filters = {
         "slice_thickness < %(thickness)s": max_slice_thickness,
         "(study_description ILIKE %(pattern)s OR series_description ILIKE %(pattern)s)": description,
-        "id < %(before)s": before_id,
+        "study_description ILIKE %(study_pattern)s": study_description,
     }
+    matches = f"SELECT {SERIES_COLUMNS} FROM series WHERE {where(filters)}"
+    if per_study:
+        matches = f"SELECT DISTINCT ON (study_uid) * FROM ({matches}) m ORDER BY study_uid, id DESC"
+    # Without DISTINCT ON the planner flattens the subquery, so the cursor still reaches the primary key index.
     with pool().connection() as conn:
-        return conn.execute(
-            f"SELECT {SERIES_COLUMNS} FROM series WHERE {where(filters)} ORDER BY id DESC LIMIT %(limit)s",
+        rows = conn.execute(
+            f"SELECT * FROM ({matches}) s WHERE {where({'id < %(before)s': before_id})} "
+            "ORDER BY id DESC LIMIT %(limit)s",
             {
                 "thickness": max_slice_thickness,
                 "pattern": f"%{like_literal(description)}%",
+                "study_pattern": f"%{like_literal(study_description)}%",
                 "before": before_id,
                 "limit": limit,
             },
         ).fetchall()
+        return cast(list[SeriesRecord], rows)
 
 
 def like_literal(text: str | None) -> str:
@@ -243,7 +267,10 @@ def like_literal(text: str | None) -> str:
 
 def get_series(series_id: int) -> SeriesRecord | None:
     with pool().connection() as conn:
-        return conn.execute(f"SELECT {SERIES_COLUMNS} FROM series WHERE id = %s", (series_id,)).fetchone()
+        return cast(
+            SeriesRecord | None,
+            conn.execute(f"SELECT {SERIES_COLUMNS} FROM series WHERE id = %s", (series_id,)).fetchone(),
+        )
 
 
 # The version check is part of each image or location query, so the data and its version come from one snapshot.
@@ -253,26 +280,29 @@ CURRENT = "coalesce(updated_at = %(version)s::timestamptz, true) AS current"
 
 def get_positions(series_id: int, version: datetime | None) -> PositionRecord | None:
     with pool().connection() as conn:
-        return conn.execute(
+        row = conn.execute(
             f"SELECT z_positions, slice_spacing, {CURRENT} FROM series WHERE id = %(id)s",
             {"id": series_id, "version": version},
         ).fetchone()
+        return cast(PositionRecord | None, row)
 
 
 def get_axial(series_id: int, index: int, version: datetime | None) -> AxialRecord | None:
     """Everything one axial image needs, in one query. Postgres arrays start at 1; out of range gives file NULL."""
     with pool().connection() as conn:
-        return conn.execute(
+        row = conn.execute(
             "SELECT sagittal IS NOT NULL AS analysis_available, pixel_spacing, rows, columns, "
             f"files[%(subscript)s] AS file, {CURRENT} FROM series WHERE id = %(id)s",
             {"subscript": index + 1, "id": series_id, "version": version},
         ).fetchone()
+        return cast(AxialRecord | None, row)
 
 
 def get_sagittal(series_id: int, version: datetime | None) -> SagittalRecord | None:
     with pool().connection() as conn:
-        return conn.execute(
+        row = conn.execute(
             "SELECT sagittal, sagittal_encoding, cardinality(z_positions) AS num_slices, rows, pixel_spacing, "
             f"slice_spacing, {CURRENT} FROM series WHERE id = %(id)s",
             {"id": series_id, "version": version},
         ).fetchone()
+        return cast(SagittalRecord | None, row)

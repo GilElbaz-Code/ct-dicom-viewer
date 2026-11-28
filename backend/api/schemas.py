@@ -26,6 +26,9 @@ NOT_FOUND: dict[int | str, dict[str, Any]] = {
 INVALID: dict[int | str, dict[str, Any]] = {
     HTTPStatus.UNPROCESSABLE_CONTENT: {"model": Error, "description": "Invalid input, with the reason"}
 }
+BAD_PATH: dict[int | str, dict[str, Any]] = {
+    HTTPStatus.BAD_REQUEST: {"model": Error, "description": "The folder is outside the data directory or not found"}
+}
 CONFLICT: dict[int | str, dict[str, Any]] = {
     HTTPStatus.CONFLICT: {"model": Error, "description": "`v` names an older version: the series was indexed again"}
 }
@@ -40,6 +43,7 @@ class Job(BaseModel):
     id: int
     path: str
     batch_id: UUID | None
+    csv_row: int | None  # the row in the CSV as a spreadsheet numbers it, header included; None for a single folder
     status: Literal["queued", "running", "done", "failed"]
     error: str | None
     series_id: int | None

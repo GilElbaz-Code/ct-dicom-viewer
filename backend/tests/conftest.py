@@ -1,9 +1,21 @@
 """Test data: tiny synthetic CT series written with pydicom (no real patient data needed, also in CI)."""
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+
+from core.config import settings
+from db.pool import close_pool, pool
+
+# The database tests drop and recreate the tables there: never point it at a database you want to keep.
+DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+needs_database = pytest.mark.skipif(
+    not DATABASE_URL, reason="set TEST_DATABASE_URL to a disposable PostgreSQL database"
+)
 
 
 def write_slice(
@@ -51,12 +63,37 @@ def write_slice(
 def make_series(tmp_path):
     """make_series("name", n) -> directory with n slices from z = -100 upward; slice i has pixel value 10 * i."""
 
-    def make(name="series", n=5, step=2.5):
+    def make(name="series", n=5, step=2.5, series_uid="1.2.826.0.1.1"):
         directory = tmp_path / name
         directory.mkdir()
         for i in range(n):
             # File names run opposite to z: reading in name order would give a reversed volume.
-            write_slice(directory / f"{n - i:03}.dcm", z=-100 + i * step, value=10 * i)
+            write_slice(directory / f"{n - i:03}.dcm", z=-100 + i * step, value=10 * i, series_uid=series_uid)
         return directory
 
     return make
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    """Empty tables from schema.sql in the TEST_DATABASE_URL database, with DATA_DIR in a temporary folder."""
+    monkeypatch.setattr(settings, "database_url", DATABASE_URL)
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    close_pool()
+    with pool().connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS job_outbox, jobs, series CASCADE")
+        conn.execute((Path(__file__).parents[1] / "schema.sql").read_text())
+    yield
+    close_pool()
+
+
+def expire(job_id):
+    with pool().connection() as conn:
+        conn.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
+
+
+def make_due(job_id):
+    with pool().connection() as conn:
+        conn.execute(
+            "UPDATE job_outbox SET next_dispatch_at = now() - interval '1 second' WHERE job_id = %s", (job_id,)
+        )

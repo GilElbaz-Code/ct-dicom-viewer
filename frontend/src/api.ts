@@ -6,6 +6,7 @@ export interface Job {
   id: number;
   path: string;
   batch_id: string | null;
+  csv_row: number | null; // its row in the CSV as a spreadsheet numbers it (header included)
   status: JobStatus;
   error: string | null;
   series_id: number | null;
@@ -47,6 +48,14 @@ export interface Located {
 
 export type SliceTarget = { z: number } | { index: number };
 
+// per_study: one row per study (its newest matching series).
+export type SeriesFilters = {
+  max_slice_thickness?: number;
+  description?: string;
+  study_description?: string;
+  per_study?: boolean;
+};
+
 // Lists come in pages, newest first. A full page means there may be more: ask again with its last id.
 export const PAGE_SIZE = 100;
 export const nextPage = (page: { id: number }[]) => (page.length === PAGE_SIZE ? page[page.length - 1].id : undefined);
@@ -79,7 +88,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-const query = (params: Record<string, string | number | undefined>) =>
+const query = (params: Record<string, string | number | boolean | undefined>) =>
   new URLSearchParams(
     Object.entries(params)
       .filter(([, value]) => value !== undefined && value !== "")
@@ -87,7 +96,7 @@ const query = (params: Record<string, string | number | undefined>) =>
   ).toString();
 
 export const api = {
-  searchSeries: (filters: { max_slice_thickness?: number; description?: string }, beforeId?: number) =>
+  searchSeries: (filters: SeriesFilters, beforeId?: number) =>
     request<Series[]>(`/series?${query({ ...filters, before_id: beforeId, limit: PAGE_SIZE })}`),
   getSeries: (id: number) => request<Series>(`/series/${id}`),
   // `v` (updated_at as received, never re-formatted) makes the API answer 409 once the series is indexed again.
@@ -102,9 +111,11 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
     }),
-  indexCsv: (file: File) => {
+  // batchId is chosen once per picked file, so sending the same upload again creates no duplicate jobs.
+  indexCsv: ({ file, batchId }: { file: File; batchId: string }) => {
     const form = new FormData();
     form.append("file", file);
+    form.append("batch_id", batchId);
     return request<Job[]>("/batches", { method: "POST", body: form });
   },
 };

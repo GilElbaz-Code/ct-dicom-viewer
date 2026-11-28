@@ -9,12 +9,6 @@ from psycopg_pool import ConnectionPool
 
 from core.config import settings
 
-POOL_SIZE = 10
-POOL_WAIT_SECONDS = 5  # a request waiting longer for a connection gets 503 instead of hanging
-# No statement may hang a pooled connection: the slowest is a series upsert with its plane, well under a second.
-SESSION_OPTIONS = "-c statement_timeout=10000 -c lock_timeout=3000"  # milliseconds
-
-
 _pool: ConnectionPool[Connection[DictRow]] | None = None
 _lock = threading.Lock()  # concurrent first requests must build one pool, not one each
 
@@ -28,11 +22,15 @@ def pool() -> ConnectionPool[Connection[DictRow]]:
                 _pool = ConnectionPool(
                     conninfo=settings.database_url,
                     connection_class=Connection[DictRow],
-                    kwargs={"row_factory": dict_row, "options": SESSION_OPTIONS},
+                    kwargs={
+                        "row_factory": dict_row,
+                        "options": f"-c statement_timeout={settings.statement_timeout_ms} "
+                        f"-c lock_timeout={settings.lock_timeout_ms}",
+                    },
                     check=ConnectionPool.check_connection,  # tested before use, so a database restart is survived
                     min_size=1,
-                    max_size=POOL_SIZE,
-                    timeout=POOL_WAIT_SECONDS,
+                    max_size=settings.pool_size,
+                    timeout=settings.pool_wait_seconds,
                     open=True,
                 )
     return _pool

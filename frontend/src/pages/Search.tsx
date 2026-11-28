@@ -1,15 +1,14 @@
-import { Alert, Button, Group, NumberInput, Paper, Stack, Table, Text, TextInput } from "@mantine/core";
+import { Alert, Button, Checkbox, Group, NumberInput, Paper, Stack, Table, Text, TextInput } from "@mantine/core";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { type SubmitEvent, useState } from "react";
-import { api, nextPage } from "../api";
-
-type Filters = { max_slice_thickness?: number; description?: string };
+import { type SeriesFilters, api, nextPage } from "../api";
 
 /** Queries across every indexed study, e.g. all series thinner than 1.5 mm. */
 export function Search({ onOpen }: { onOpen: (id: number) => void }) {
   const [thickness, setThickness] = useState<string | number>("");
   const [text, setText] = useState("");
-  const [filters, setFilters] = useState<Filters>({});
+  const [perStudy, setPerStudy] = useState(false);
+  const [filters, setFilters] = useState<SeriesFilters>({});
   const result = useInfiniteQuery({
     queryKey: ["series", "search", filters],
     queryFn: ({ pageParam }) => api.searchSeries(filters, pageParam),
@@ -20,9 +19,11 @@ export function Search({ onOpen }: { onOpen: (id: number) => void }) {
 
   function search(event: SubmitEvent) {
     event.preventDefault();
+    const description = text.trim() || undefined;
     setFilters({
       max_slice_thickness: thickness === "" || Number(thickness) <= 0 ? undefined : Number(thickness),
-      description: text.trim() || undefined,
+      // Studies: the text must be in the study description, and each study is listed once.
+      ...(perStudy ? { study_description: description, per_study: true } : { description }),
     });
   }
 
@@ -48,6 +49,12 @@ export function Search({ onOpen }: { onOpen: (id: number) => void }) {
               value={text}
               onChange={(event) => setText(event.currentTarget.value)}
             />
+            <Checkbox
+              label="One row per study (study description only)"
+              mb={8}
+              checked={perStudy}
+              onChange={(event) => setPerStudy(event.currentTarget.checked)}
+            />
             <Button type="submit">Search</Button>
           </Group>
         </form>
@@ -57,7 +64,9 @@ export function Search({ onOpen }: { onOpen: (id: number) => void }) {
 
       <Paper withBorder p="md">
         <Text size="sm" c="dimmed" mb="sm">
-          {rows ? `${rows.length}${result.hasNextPage ? " most recent" : ""} series` : "Searching…"}
+          {rows
+            ? `${rows.length}${result.hasNextPage ? " most recent" : ""} ${filters.per_study ? "studies (newest matching series of each)" : "series"}`
+            : "Searching…"}
         </Text>
         <Table.ScrollContainer minWidth={760}>
           <Table highlightOnHover tabularNums verticalSpacing="sm">

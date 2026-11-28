@@ -30,6 +30,8 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
   const [batchId, setBatchId] = useState<string | null>(null);
   const [path, setPath] = useState("");
   const [csv, setCsv] = useState<File | null>(null);
+  // New for every picked file and kept across retries of its upload, so a resend cannot create the jobs twice.
+  const [csvBatchId, setCsvBatchId] = useState("");
 
   const directories = useQuery({ queryKey: ["directories"], queryFn: api.directories });
   const jobs = useInfiniteQuery({
@@ -121,9 +123,16 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
               accept=".csv,text/csv"
               clearable
               value={csv}
-              onChange={setCsv}
+              onChange={(file) => {
+                setCsv(file);
+                setCsvBatchId(crypto.randomUUID());
+              }}
             />
-            <Button disabled={!csv} loading={indexCsv.isPending} onClick={() => csv && indexCsv.mutate(csv)}>
+            <Button
+              disabled={!csv}
+              loading={indexCsv.isPending}
+              onClick={() => csv && indexCsv.mutate({ file: csv, batchId: csvBatchId })}
+            >
               Index all rows
             </Button>
           </Group>
@@ -144,6 +153,7 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>Job</Table.Th>
+                {batchId && <Table.Th>CSV row</Table.Th>}
                 <Table.Th>Folder</Table.Th>
                 <Table.Th>Status</Table.Th>
                 <Table.Th>Result</Table.Th>
@@ -154,6 +164,7 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
               {jobList?.map((job) => (
                 <Table.Tr key={job.id}>
                   <Table.Td>{job.id}</Table.Td>
+                  {batchId && <Table.Td>{job.csv_row}</Table.Td>}
                   <Table.Td>
                     {job.path}
                     {job.batch_id && !batchId && (
