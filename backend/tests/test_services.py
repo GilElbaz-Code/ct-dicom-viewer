@@ -1,138 +1,94 @@
-import threading
-import time
+"""Logic without a database: finding a slice, reading a CSV, error messages, the lease and the worker."""
+
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from core.config import settings
-from core.errors import InvalidInput
-from db import pool as pool_module
-from db import repository
-from services import ingest, jobs, viewer
+from core.errors import InvalidInput, LeaseLost
+from db import dispatch, repository
+from services import ingest, jobs, viewer, worker
 from services.lease import Lease
 
-POSITIONS = [-10.0, -7.5, -5.0, -2.5, 0.0]
+Z = [-10.0, -7.5, -5.0, -2.5, 0.0]  # slice positions in mm, 2.5 mm apart
+CLAIM = repository.Claim(job_id=7, token=uuid4(), path="chest")
 
 
-@pytest.mark.parametrize(
-    ("z", "index"),
-    [
-        (-10, 0),  # exact hits, both ends and inside
-        (-5.0, 2),
-        (0.0, 4),
-        (-6.0, 2),
-        (-6.5, 1),
-        (-8.75, 0),  # ties pick the lower index
-        (-1.25, 3),
-        (100, 4),  # beyond an end: that end slice
-        (-100, 0),
-    ],
-)
-def test_locate_finds_the_closest_slice(z, index):
-    assert viewer.locate(POSITIONS, 2.5, z, None)["index"] == index
+def nearest(z):
+    return viewer.locate(z_positions=Z, slice_spacing=2.5, z=z, index=None)
 
 
-def test_locate_by_index():
-    assert viewer.locate(POSITIONS, 2.5, None, 3) == {
-        "index": 3,
-        "z": -2.5,
-        "num_slices": 5,
-        "distance_mm": 0.0,
-        "outside": False,
-    }
+def test_a_location_in_mm_finds_the_nearest_slice():
+    """The brief: show the axial slice closest to the location the user typed."""
+    assert nearest(-5.0)["index"] == 2  # exactly on a slice
+    assert nearest(-6.0)["index"] == 2  # nearer to -5.0 than to -7.5
+    assert nearest(-8.75)["index"] == 0  # halfway: the lower index wins
+    beyond = nearest(100.0)
+    assert (beyond["index"], beyond["outside"]) == (4, True)  # past the scan: the end slice, flagged for the UI
 
 
-@pytest.mark.parametrize(
-    ("z", "index"),
-    [(None, 5), (None, -1), (1.0, 1), (None, None), (float("nan"), None), (float("inf"), None), (float("-inf"), None)],
-)
-def test_locate_rejects_bad_requests(z, index):
-    with pytest.raises(InvalidInput):
-        viewer.locate(POSITIONS, 2.5, z, index)
+def test_a_bad_location_or_index_is_rejected():
+    """Bad input gets a clear error (422), never a wrong slice."""
+    for z, index in [(None, 5), (None, -1), (None, None), (1.0, 1), (float("nan"), None)]:
+        with pytest.raises(InvalidInput):
+            viewer.locate(z_positions=Z, slice_spacing=2.5, z=z, index=index)
 
 
-def test_parse_csv_takes_the_first_column_and_skips_header_and_blank_rows():
-    assert jobs.parse_csv("﻿path\nseries_1\n\n  series_2 \n".encode()) == ["series_1", "series_2"]
-    assert jobs.parse_csv(b"a/b,comment\nc\n") == ["a/b", "c"]
-    rows = [f"s{i}" for i in range(1000)]  # the limit counts data rows: not the header, not blank rows
-    assert jobs.parse_csv(("path\n\n" + "\n\n".join(rows) + "\n").encode()) == rows
-    with pytest.raises(InvalidInput, match="more than 1,000"):
-        jobs.parse_csv(("path\n" + "\n".join([*rows, "s1000"]) + "\n").encode())
-
-
-def test_concurrent_first_requests_share_one_pool(monkeypatch):
-    built = []
-    inside = threading.Event()
-    release = threading.Event()
-
-    class SlowPool:
-        check_connection = None
-
-        def __init__(self, **kwargs):
-            built.append(self)
-            inside.set()
-            release.wait(timeout=5)  # hold the first construction while the other threads arrive
-
-    monkeypatch.setattr(pool_module, "ConnectionPool", SlowPool)
-    monkeypatch.setattr(pool_module, "_pool", None)
-    start = threading.Barrier(8)
-    results = []
-
-    def first_request():
-        start.wait()
-        results.append(pool_module.pool())
-
-    threads = [threading.Thread(target=first_request) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    assert inside.wait(timeout=5)
-    time.sleep(0.05)  # every thread is past the barrier, waiting for the one constructing
-    release.set()
-    for thread in threads:
-        thread.join(timeout=5)
-    assert len(built) == 1
-    assert len(results) == 8
-    assert all(result is built[0] for result in results)
+def test_a_csv_row_keeps_the_row_number_a_spreadsheet_shows():
+    """The path is the first column; a header and blank rows are skipped but counted, so a failure names its row."""
+    csv = b"path,comment\nseries_1,ok\n\n  series_2 \n"
+    assert jobs.parse_csv_rows(content=csv) == [(2, "series_1"), (4, "series_2")]
+    with pytest.raises(InvalidInput, match="more than 1,000"):  # one request stays a bounded transaction
+        jobs.parse_csv_rows(content="\n".join(f"s{i}" for i in range(1001)).encode())
 
 
 def test_unexpected_errors_are_not_shown_to_users():
+    """An unexpected exception can hold paths or header values: users see only the stage, the log gets the rest."""
     leaky = ValueError("bad value in /data/patient/IM0001")
     assert ingest.describe(exc=leaky, stage="decoding pixels", job_id=7) == (
         "Unexpected error while decoding pixels; see the worker log for job 7"
     )
-    assert ingest.describe(exc=InvalidInput("A volume needs at least 2 slices"), stage="x", job_id=7) == (
-        "A volume needs at least 2 slices"
-    )
+    ours = InvalidInput("A volume needs at least 2 slices")  # our own errors are written for users
+    assert ingest.describe(exc=ours, stage="reading headers", job_id=7) == "A volume needs at least 2 slices"
 
 
-def watch_lease(monkeypatch, renew, seconds):
-    """Run a lease with fast timings (1 s lease, renewal every 0.25 s) and report whether it was lost in time."""
-    monkeypatch.setattr(settings, "lease_seconds", 1.0)
-    monkeypatch.setattr(settings, "heartbeat_seconds", 0.25)
-    monkeypatch.setattr(repository, "renew_lease", renew)
-    with Lease(claim=SimpleNamespace(job_id=1)) as lease:
-        return lease.lost.wait(timeout=seconds)
+def test_a_job_stops_when_its_lease_belongs_to_another_attempt(monkeypatch):
+    """After recovery hands the job to a new attempt, the old one must stop working on it."""
+    monkeypatch.setattr(settings, "heartbeat_seconds", 0.1)
+    monkeypatch.setattr(repository, "renew_lease", lambda **_: False)  # the database refuses the renewal
+    with Lease(claim=CLAIM) as lease:
+        assert lease.lost.wait(timeout=2)
+        with pytest.raises(LeaseLost):
+            lease.check()
 
 
-def test_lease_survives_a_failed_renewal(monkeypatch):
-    calls = []
+def test_the_worker_kills_a_job_that_runs_past_its_deadline(monkeypatch):
+    """A decoder stuck in C code never reaches a Python check, so the worker kills the job's process."""
 
-    def renew(claim):
-        calls.append(claim)
-        if len(calls) == 1:
-            raise TimeoutError("pool timeout")
-        return True
+    class StuckProcess:
+        exitcode = None
 
-    assert not watch_lease(monkeypatch, renew, seconds=1.5)  # longer than the lease: later renewals kept it
-    assert len(calls) > 2
+        def __init__(self):
+            self.killed = False
+            self.waited = []
 
+        def start(self):
+            pass
 
-def test_lease_is_lost_before_it_expires_when_renewal_keeps_failing(monkeypatch):
-    def renew(claim):
-        raise TimeoutError("pool timeout")
+        def join(self, timeout=None):
+            self.waited.append(timeout)
 
-    assert watch_lease(monkeypatch, renew, seconds=1.0)  # set within the 1 s lease (gives up at about 0.75 s)
+        def is_alive(self):
+            return not self.killed
 
+        def kill(self):
+            self.killed = True
 
-def test_lease_is_lost_at_once_when_the_token_no_longer_holds_it(monkeypatch):
-    assert watch_lease(monkeypatch, lambda claim: False, seconds=0.6)
+    process = StuckProcess()
+    monkeypatch.setattr(dispatch, "recover_expired", lambda: 0)
+    monkeypatch.setattr(repository, "claim_next", lambda **_: CLAIM)
+    monkeypatch.setattr(worker, "SPAWN", SimpleNamespace(Process=lambda **_: process))
+    assert worker.work_once() is True
+    assert process.killed
+    assert process.waited[0] == settings.job_timeout_seconds

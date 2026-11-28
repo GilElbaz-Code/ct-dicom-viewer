@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from typing import LiteralString, cast
 
 import numpy as np
 import pytest
@@ -23,13 +24,13 @@ def write_slice(
     z,
     *,
     series_uid="1.2.826.0.1.1",
-    value=0,
+    value: int | np.ndarray = 0,
     size=8,
     orientation=(1, 0, 0, 0, 1, 0),
     pixel_spacing=(0.5, 0.5),
     rescale=(1, -1024),
 ):
-    """One 8x8 CT slice at height z whose stored pixels all equal `value` (HU = slope * value + intercept)."""
+    """One 8x8 CT slice at height z with stored pixels `value` (HU = slope * value + intercept)."""
     meta = FileMetaDataset()
     meta.MediaStorageSOPClassUID = CTImageStorage
     meta.MediaStorageSOPInstanceUID = generate_uid()
@@ -81,8 +82,9 @@ def database(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     close_pool()
     with pool().connection() as conn:
-        conn.execute("DROP TABLE IF EXISTS job_outbox, jobs, series CASCADE")
-        conn.execute((Path(__file__).parents[1] / "schema.sql").read_text())
+        conn.execute("DROP TABLE IF EXISTS jobs, series CASCADE")
+        schema = (Path(__file__).parents[1] / "schema.sql").read_text()
+        conn.execute(cast(LiteralString, schema))  # our own file, not user input
     yield
     close_pool()
 
@@ -94,6 +96,4 @@ def expire(job_id):
 
 def make_due(job_id):
     with pool().connection() as conn:
-        conn.execute(
-            "UPDATE job_outbox SET next_dispatch_at = now() - interval '1 second' WHERE job_id = %s", (job_id,)
-        )
+        conn.execute("UPDATE jobs SET run_after = now() - interval '1 second' WHERE id = %s", (job_id,))

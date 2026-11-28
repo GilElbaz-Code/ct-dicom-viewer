@@ -1,53 +1,14 @@
-"""Submitting work. Each DICOM directory becomes a row in `jobs` (what users see) plus a task in the RQ queue."""
+"""Submitting work. Each DICOM directory becomes a queued row in `jobs`: what users see and what workers claim."""
 
 import csv
 import io
-from functools import cache
 from uuid import UUID, uuid4
-
-from redis import Redis
-from rq import Queue
 
 from core.config import settings
 from core.errors import InvalidInput
 from core.types import JobRecord
 from db import repository
 from services import ingest
-
-
-@cache
-def queue() -> Queue:
-    timeout = settings.redis_timeout_seconds  # a hung Redis fails the relay's pass quickly; the outbox retries it
-    return Queue(
-        connection=Redis.from_url(url=settings.redis_url, socket_connect_timeout=timeout, socket_timeout=timeout)
-    )
-
-
-def publish(job_ids: list[int]) -> None:
-    """Called by the relay, two Redis round trips per batch. A job still waiting in the queue is not added twice
-    (a second copy would only inflate the queue length); any other duplicate is harmless."""
-    q = queue()
-    rq_ids = [f"ingest-{job_id}" for job_id in job_ids]
-    # RQ keeps the job record and queue list separately. Only a list entry can reach a worker.
-    with q.connection.pipeline(transaction=False) as pipe:
-        for rq_id in rq_ids:
-            pipe.lpos(q.key, rq_id)
-        positions = pipe.execute()
-    batch = [
-        Queue.prepare_data(
-            ingest.run,
-            (job_id,),
-            job_id=rq_id,
-            # A backstop only: Lease.check stops the attempt first, with a reason the user can read.
-            timeout=settings.job_timeout_seconds + 60,
-            result_ttl=0,
-            failure_ttl=86400,
-        )
-        for job_id, rq_id, position in zip(job_ids, rq_ids, positions, strict=True)
-        if position is None
-    ]
-    if batch:
-        q.enqueue_many(batch)
 
 
 def submit(path: str) -> JobRecord:

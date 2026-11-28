@@ -1,4 +1,4 @@
--- Metadata index and job history.
+-- Metadata index, job history and the job queue.
 -- Postgres runs this file once, when the database volume is first created
 -- (docker-compose.yml mounts it into /docker-entrypoint-initdb.d).
 
@@ -44,6 +44,7 @@ CREATE TABLE jobs (
                         CHECK (stage IN ('queued', 'headers', 'analysis', 'complete')),
     error               text,                       -- why it failed, shown to the user
     series_id           bigint REFERENCES series (id) ON DELETE SET NULL,
+    run_after           timestamptz NOT NULL DEFAULT now(),  -- a queued job is claimed at or after this (retry backoff)
     attempt_count       int NOT NULL DEFAULT 0,     -- attempts started; capped by MAX_ATTEMPTS
     attempt_token       uuid,                       -- fencing token: only the current attempt may write
     attempt_started_at  timestamptz,                -- the hard deadline counts from here
@@ -62,14 +63,5 @@ CREATE TABLE jobs (
 CREATE INDEX jobs_batch_id_idx ON jobs (batch_id, id DESC);  -- one batch, newest first, page by page
 CREATE INDEX jobs_series_id_idx ON jobs (series_id);  -- ON DELETE SET NULL from series, and per-series lookups
 CREATE INDEX jobs_expired_lease_idx ON jobs (lease_expires_at) WHERE status = 'running';
-
--- Transactional outbox: a job and its dispatch commit together; the relay publishes due rows to Redis.
--- A row lives while its job can still run: it is deleted when the job is done or has finally failed.
-CREATE TABLE job_outbox (
-    job_id            bigint PRIMARY KEY REFERENCES jobs (id) ON DELETE CASCADE,
-    next_dispatch_at  timestamptz NOT NULL DEFAULT now(),  -- publish (again) at or after this time
-    published_at      timestamptz,                          -- NULL while waiting for a first publish or a retry
-    last_error        text                                  -- why the last publish failed (e.g. Redis down)
-);
-
-CREATE INDEX job_outbox_due_idx ON job_outbox (next_dispatch_at);
+-- The queue: workers claim the oldest due job with FOR UPDATE SKIP LOCKED.
+CREATE INDEX jobs_queued_idx ON jobs (run_after, id) WHERE status = 'queued';

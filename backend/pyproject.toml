@@ -1,7 +1,7 @@
 [project]
 name = "ct-viewer"
 version = "1.0.0"
-description = "CT DICOM viewer: FastAPI API and RQ worker"
+description = "CT DICOM viewer: FastAPI API and PostgreSQL-queue worker"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi",
@@ -15,7 +15,6 @@ dependencies = [
     "pylibjpeg-openjpeg",
     "numpy",
     "pillow",
-    "rq",
 ]
 
 [dependency-groups]
