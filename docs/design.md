@@ -25,19 +25,30 @@ This document describes the full service. Part 2 implements a slice of it; the l
 
 ```mermaid
 flowchart LR
-    B[Browser] -->|HTTPS| W[nginx and React]
-    W <-->|OIDC login| I[Institutional OIDC provider]
-    W -->|API requests with identity headers| A[FastAPI]
-    B -->|Signed file uploads| O[(Object storage)]
-    A -->|Verify manifest, pin object versions| O
-    A -->|Commit queued jobs, upload sessions| P[(PostgreSQL)]
-    A -->|Search, series versions, job history| P
-    K[Workers] <-->|Claim due jobs, save results, recover expired attempts, expire uploads| P
-    K -->|Read pinned upload versions, delete expired upload objects| O
-    K -->|Read CSV directory| S[(Shared DICOM storage)]
-    A -->|Read axial slice| O
-    A -->|Read axial slice| S
+    B["Researcher's<br/>browser"] -->|HTTPS| W["nginx<br/>React UI · /api proxy"]
+    W <-.->|login| I["Institutional<br/>OIDC provider"]
+    W -->|/api| A["FastAPI<br/>submit · search · PNGs"]
+
+    A -->|"queue jobs · search"| P[("PostgreSQL<br/>series · jobs = the queue")]
+    A -->|read slices| S[("Shared DICOM<br/>storage, read-only")]
+    A -.->|"verify · read slices"| O[("Object storage<br/>browser uploads")]
+    B -.->|signed uploads| O
+
+    %% Declared from the store side so the stores share one column between API and workers.
+    P <-->|"claim · save · recover"| K["Workers × N<br/>one child process per job"]
+    S -->|read series| K
+    O -.->|pinned versions| K
+
+    classDef built fill:#e7f5ff,stroke:#1971c2,stroke-width:1.5px,color:#0b1f33
+    classDef queue fill:#fff4e6,stroke:#e8590c,stroke-width:2px,color:#3b1d06
+    classDef target fill:#f8f9fa,stroke:#868e96,stroke-dasharray:5 4,color:#495057
+    class B,W,A,K,S built
+    class P queue
+    class I,O target
 ```
+
+Solid boxes and arrows exist in Part 2; dashed ones (login, browser uploads) are the target design. PostgreSQL
+holds the metadata and is also the job queue: the API inserts jobs, workers claim them and save results there.
 
 | Component | Responsibility |
 |---|---|
