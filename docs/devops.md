@@ -7,6 +7,7 @@
 * [`backend/Dockerfile`](../backend/Dockerfile): one image for both API and worker; the compose `command` picks
   the role. Based on `python:3.13-slim`; `uv sync --frozen --no-dev` installs exactly what `uv.lock` pins.
   Dependencies install before the code is copied, so code edits reuse the cached layer. Runs as non-root.
+  The API runs two uvicorn processes; compose starts two worker replicas (`--scale worker=N` for more).
 * [`frontend/Dockerfile`](../frontend/Dockerfile): `node:24-alpine` builds the React app, then only the static
   files are copied into `nginx:1.29-alpine`. No Node or source code at runtime.
 

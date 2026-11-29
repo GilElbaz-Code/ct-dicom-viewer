@@ -46,7 +46,7 @@ Check with `docker compose version`: older versions cannot read the optional `.e
    `chest` (a case-insensitive match on the study or series description).
 
 Stop with `docker compose down`. Add `-v` to also delete the database.
-More workers process more series at once: `docker compose up -d --scale worker=6`.
+Two workers run by default; more process more series at once: `docker compose up -d --scale worker=6`.
 
 ## Why PostgreSQL
 
@@ -83,7 +83,7 @@ before validating viewer geometry and reading pixels to build the sagittal plane
 version, together with the job's status. If analysis fails, a new series stays searchable and the viewer shows
 that analysis is unavailable. A series that was already analyzed keeps its previous version whole until a
 re-analysis succeeds, so a failed or concurrent re-index never pairs new slice files with an old plane. A
-problem with the data fails the job at once, with the reason: documents, pictures and system files next to the
+problem with the data fails the job at once, with the reason: documents, pictures and dotfiles next to the
 slices are skipped, but any other unreadable file, or an image missing its position tags, fails the series and
 is named. The worker kills a child that runs past its deadline and records a timeout. Transient I/O failures
 and interrupted attempts get up to two retries by default. If the entire worker disappears, another worker can
@@ -110,6 +110,7 @@ The backend has three layers, and each only calls the one below it:
 | `backend/services/ingest.py` | The background job, given its claim: path check → headers → sagittal → save |
 | `backend/services/jobs.py` | Submit folders or a CSV: each becomes a queued job |
 | `backend/services/worker.py` | Supervise one process per attempt and stop it at its deadline |
+| `backend/services/storage.py` | List and open series files, rechecking that each stays inside the data directory |
 | `backend/db/repository.py` | All SQL |
 | `backend/services/viewer.py` | Closest slice to a location; axial and sagittal PNGs |
 | `backend/api/*.py`, `backend/main.py` | Routes, response models, error → HTTP status (`api/errors.py`) |
@@ -136,8 +137,11 @@ Interactive documentation: **http://localhost:8080/api/docs**.
 
 Slice index 0 is the most inferior slice (lowest z). Slices are always ordered by `ImagePositionPatient` z,
 never by file name. A location outside the scan shows the nearest slice and says so. *Spacing between slices*
-shows the header tag next to the spacing measured from the positions. Many series leave the tag out, and the
+adds the spacing measured from the positions when the header tag is missing or disagrees. Many series leave the tag out, and the
 PET/CT sample writes 3.27 mm while its slices are 2.5 mm apart.
+
+**Busy server:** a request that waits more than `POOL_WAIT_SECONDS` (default 5) for a database connection gets
+**503** with `Retry-After: 2` instead of hanging.
 
 **Paging:** both lists return `limit` rows (default 100, at most 500). A shorter page is the last one; otherwise
 pass the last row's `id` as `before_id` for the next page. The UI's *Load older* buttons do this.
@@ -218,7 +222,7 @@ Limits to know: indexed files are treated as immutable. The axial view reads the
 are replaced in place, re-index the folder (DICOM gives changed instances new UIDs, so this is rare). The sagittal
 view is the middle column only, and one analyzed version is kept per series (the last success to commit). Besides DICOM,
 a series folder may hold only documents and pictures (`.txt`, `.md`, `.pdf`, `.csv`, `.json`, `.xml`, `.html`,
-`.jpg`, `.png`, `.gif`, `.bmp`, `.log`) and dotfiles such as `.DS_Store`; DICOM objects
+`.htm`, `.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.log`) and dotfiles such as `.DS_Store`; DICOM objects
 without pixels, such as a DICOMDIR or a report, are skipped too. Any other file that cannot be read fails the
 series, because DICOM slices often have no extension and a truncated one must not shorten the volume silently.
 See `docs/design.md` for which parts of the full-service design are implemented.

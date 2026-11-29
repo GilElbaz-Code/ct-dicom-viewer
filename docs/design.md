@@ -253,8 +253,8 @@ tags are accepted, and private tags, dates and burned-in text are not otherwise 
 
 Shared paths are resolved, symlinks included, and must stay inside the data root, which is mounted read-only.
 An unreadable subtree fails the scan. The worker and the viewer check each file whenever they open headers or pixels.
-In production, containers would run as non-root, secrets would come from a secret manager, and traffic would use
-TLS. Application logs should avoid patient metadata and pixels; exception traces can still contain paths or
+The API and worker containers already run as non-root. In production, secrets would come from a secret manager,
+and traffic would use TLS. Application logs should avoid patient metadata and pixels; exception traces can still contain paths or
 header values, so access and retention must be restricted. Logs and backups are protected as research data.
 Restores of both PostgreSQL and the source files are tested, since a backup that was never restored is not known
 to work.
@@ -301,7 +301,7 @@ change the architecture; each is an addition to the existing tables, endpoints a
 
 ### Automated tests
 
-The backend tests use small synthetic series.
+The backend tests use small synthetic series. The frontend tests run with vitest; the page tests use jsdom and a stubbed `fetch`.
 
 | File | What it checks |
 |---|---|
@@ -309,6 +309,8 @@ The backend tests use small synthetic series.
 | `test_services.py` (no database) | Nearest slice selection, invalid locations, CSV row numbering and limits, and user-visible error messages |
 | `test_queue.py` (PostgreSQL) | Concurrent claiming, retry delays and exhaustion, changed attempt limits, stale writes, and a real child killed at its deadline followed by a successful retry |
 | `test_api.py` (PostgreSQL) | Index a folder, then search it by thickness and by study description (every series, and one row per study) and view it; a missing folder or one outside the library gets 400 and no job; each CSV row succeeds or fails on its own, with its reason and row number; sending the same batch twice runs it once; metadata stays searchable after analysis failure; a failed re-index preserves the previous viewer version; a superseded version returns 409 |
+| `frontend/tests/location.test.mjs` | Switching between mm and index keeps the slice chosen at a midpoint; a location in mm waits for the API's answer, an index inside the scan names its image at once |
+| `frontend/tests/pages.test.tsx` | A failed search shows its reason; a folder whose job is already done is marked indexed; picking a series hands its id to the app; a remembered series that no longer exists is forgotten |
 
 The database tests skip unless `TEST_DATABASE_URL` is set, because they drop and recreate the tables. The API
 tests run each job in the test process instead of a worker process. The queue integration test uses the worker's normal claim and spawn path.
