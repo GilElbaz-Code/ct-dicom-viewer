@@ -23,8 +23,13 @@ Version = Annotated[
 ]
 
 
-def image_cache() -> dict[str, str]:
-    return {"Cache-Control": f"private, max-age={settings.image_cache_seconds}"}
+def image_cache(version: datetime | None) -> dict[str, str]:
+    """A URL with `v` names one version, whose image never changes; without `v` it shows whatever is current."""
+    # shortcut: a renderer change (window_png, MAX_RENDER_SIDE) reaches browsers holding a versioned image only after
+    # a re-index; add a render version to the URL if rendering changes while people use the viewer.
+    if version is None:
+        return {"Cache-Control": f"private, max-age={settings.image_cache_seconds}"}
+    return {"Cache-Control": f"private, max-age={settings.versioned_image_cache_seconds}, immutable"}
 
 
 @router.get("", status_code=HTTPStatus.OK, response_model=list[Series], responses=INVALID)
@@ -78,7 +83,7 @@ def axial(
     return Response(
         content=viewer.axial_png(series_id=series_id, index=index, width=window, level=level, version=v),
         media_type="image/png",
-        headers=image_cache(),
+        headers=image_cache(version=v),
     )
 
 
@@ -92,5 +97,5 @@ def sagittal(series_id: SeriesId, window: Width = 400, level: Level = 40, v: Ver
     return Response(
         content=viewer.sagittal_png(series_id=series_id, width=window, level=level, version=v),
         media_type="image/png",
-        headers=image_cache(),
+        headers=image_cache(version=v),
     )

@@ -158,7 +158,8 @@ CSV again with it returns the jobs already created instead of creating them twic
 current version gets **409 Conflict** (`Cache-Control: no-store`) instead of data from the newer version, so a
 viewer never pairs an old slice list with a new image. The version is compared in the same query that reads the
 data. Without `v` the current version is served. The UI sends `v` with every request, and on a 409 it reloads
-the series metadata and redraws the viewer for the new version.
+the series metadata and redraws the viewer for the new version. An image URL with `v` therefore always shows the
+same image, so browsers may keep it (`immutable`, one year). Without `v`, images are cached for five minutes.
 
 **Image limits:** a slice may have at most 2048 × 2048 pixels (env `MAX_FRAME_PIXELS`) and 4096 per side, checked from the header before
 any pixels are decoded. Both views preserve physical proportions and scale down to fit `MAX_RENDER_SIDE`.

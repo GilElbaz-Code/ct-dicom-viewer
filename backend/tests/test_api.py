@@ -114,7 +114,8 @@ def test_metadata_stays_searchable_when_analysis_fails(client, make_series, monk
 
 def test_a_viewer_showing_an_old_version_gets_409_instead_of_mixed_images(client, make_series, tmp_path):
     """Indexing a folder again changes its slice list. A request naming the old version gets 409, so the viewer
-    reloads instead of pairing an old slice list with a new image."""
+    reloads instead of pairing an old slice list with a new image. So the browser may keep a versioned image for
+    good, but not one without `v`."""
     make_series("chest", n=5)
     index(client, "chest")
     [series] = client.get("/api/series").json()
@@ -123,4 +124,7 @@ def test_a_viewer_showing_an_old_version_gets_409_instead_of_mixed_images(client
     url = f"/api/series/{series['id']}/sagittal"
     assert client.get(url, params={"v": series["updated_at"]}).status_code == 409
     current = client.get(f"/api/series/{series['id']}").json()["updated_at"]
-    assert client.get(url, params={"v": current}).status_code == 200
+    response = client.get(url, params={"v": current})
+    assert response.status_code == 200
+    assert "immutable" in response.headers["cache-control"]
+    assert "immutable" not in client.get(url).headers["cache-control"]

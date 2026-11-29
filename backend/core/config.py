@@ -35,8 +35,10 @@ class Settings(BaseSettings):
     max_frame_pixels: int = Field(default=2048 * 2048, ge=1)  # one decoded slice, Rows x Columns (CT: 512 x 512)
     max_render_side: int = Field(default=4096, ge=1)  # either side of a PNG after stretching to physical proportions
 
-    # Re-indexing can change an image, so the cache is short; the UI also sends `v`, so a URL names one version.
+    # Browser cache for images. Without `v`, re-indexing can change the image behind a URL, so the cache is short.
     image_cache_seconds: int = Field(default=300, ge=0)
+    # With `v` (the UI always sends it), the URL names one version: its image never changes, so it is `immutable`.
+    versioned_image_cache_seconds: int = Field(default=31_536_000, ge=0)
 
 
 settings = Settings()
