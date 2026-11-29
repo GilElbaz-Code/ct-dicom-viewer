@@ -3,11 +3,12 @@
 import multiprocessing
 import signal
 from threading import Event
+from time import monotonic
 from uuid import uuid4
 
 from core.config import settings
 from core.logger import logger
-from db import dispatch, repository
+from db import repository
 from db.pool import close_pool
 from services import ingest
 
@@ -24,20 +25,25 @@ def run_job(claim: repository.Claim) -> None:
 
 
 def work_once() -> bool:
-    """Recover expired leases, then run the oldest due job. True when a job ran, so the worker looks again at once."""
-    dispatch.recover_expired()
+    """Recover expired attempts, then supervise one child until its claim deadline."""
+    repository.recover_expired()
     claim = repository.claim_next(token=uuid4())
     if claim is None:
         return False
     process = SPAWN.Process(target=run_job, kwargs={"claim": claim}, name=f"job-{claim.job_id}")
     process.start()
-    process.join(timeout=settings.job_timeout_seconds)
-    if process.is_alive():  # stuck where Lease.check never runs, e.g. inside a decoder; its lease has expired by now
-        logger.error("Killing job %s: still running after %s s", claim.job_id, settings.job_timeout_seconds)
+    process.join(timeout=max(0.0, claim.deadline - monotonic()))
+    if process.is_alive():
+        logger.error(f"Killing job {claim.job_id} after its {settings.job_timeout_seconds} s deadline")
         process.kill()
         process.join()
-    elif process.exitcode != 0:  # e.g. killed for memory: its lease expires and recovery retries the attempt
-        logger.error("Job %s process exited with code %s", claim.job_id, process.exitcode)
+        # PostgreSQL may still be releasing the child's transaction. Recovery skips a locked row and
+        # the next worker pass picks it up with the same recorded timeout.
+        repository.recover_expired()
+    elif process.exitcode != 0:
+        error = f"Job process exited unexpectedly with code {process.exitcode}"
+        logger.error(f"Job {claim.job_id}: {error}")
+        repository.finish_failed_attempt(claim=claim, error=error, retryable=True)
     return True
 
 

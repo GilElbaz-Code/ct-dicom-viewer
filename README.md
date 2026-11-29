@@ -76,8 +76,7 @@ make storage and query measurements essential. What I would change:
 
 `web` (nginx) serves the React app and forwards `/api` to `api` (FastAPI). Submitting a folder, or each row of a
 CSV, inserts a queued row in `jobs`. That table is also the queue: a `worker` claims the oldest due job with
-`FOR UPDATE SKIP LOCKED` (so two workers never take the same one) and runs it in a process of its own, which it
-kills if it outlives the deadline. The job process renews its lease with a heartbeat while it reads the DICOM
+`FOR UPDATE SKIP LOCKED` and starts a child process with a fixed deadline. The child reads the DICOM
 headers, checks the folder holds one series, and sorts the slices by position. It commits the header metadata
 before validating viewer geometry and reading pixels to build the sagittal plane
 (the "analysis"). A successful analysis saves the headers, the slice file list and the sagittal plane as one
@@ -86,9 +85,10 @@ that analysis is unavailable. A series that was already analyzed keeps its previ
 re-analysis succeeds, so a failed or concurrent re-index never pairs new slice files with an old plane. A
 problem with the data fails the job at once, with the reason: documents, pictures and system files next to the
 slices are skipped, but any other unreadable file, or an image missing its position tags, fails the series and
-is named. Database and storage I/O errors, a killed job process and a dead
-worker are retried twice before the job fails with the reason. Only a queued job can be claimed, so a finished
-job never runs again ([design.md, *Durability and failures*](docs/design.md#durability-and-failures)). The viewer reads one DICOM
+is named. The worker kills a child that runs past its deadline and records a timeout. Transient I/O failures
+and interrupted attempts get up to two retries by default. If the entire worker disappears, another worker can
+recover its job once the original deadline passes (up to 30 minutes by default, plus retry backoff and pickup).
+Each result write checks the attempt token in the same transaction. The viewer reads one DICOM
 file per axial image and windows it into a PNG on the server.
 
 The backend has three layers, and each only calls the one below it:
@@ -105,11 +105,11 @@ The backend has three layers, and each only calls the one below it:
 
 | File | What it does |
 |---|---|
-| `backend/schema.sql` | Two tables: `series` (metadata, slice positions, analysis output) and `jobs` (status, attempts, lease; also the queue) |
+| `backend/schema.sql` | `series` stores metadata, slice positions and analysis. `jobs` stores the queue, attempt deadlines and status. |
 | `backend/services/dicom.py` | Read and validate a folder's headers; HU conversion; sagittal; window/level to PNG |
 | `backend/services/ingest.py` | The background job, given its claim: path check → headers → sagittal → save |
 | `backend/services/jobs.py` | Submit folders or a CSV: each becomes a queued job |
-| `backend/services/worker.py`, `backend/db/dispatch.py` | Worker loop: recover expired leases, claim the next job, run it in its own process |
+| `backend/services/worker.py` | Supervise one process per attempt and stop it at its deadline |
 | `backend/db/repository.py` | All SQL |
 | `backend/services/viewer.py` | Closest slice to a location; axial and sagittal PNGs |
 | `backend/api/*.py`, `backend/main.py` | Routes, response models, error → HTTP status (`api/errors.py`) |
@@ -190,7 +190,7 @@ npm run dev                               # UI on http://localhost:5173, forward
 | `POSTGRES_PASSWORD` | `ctviewer` | Set it in `.env` before the first start (see `.env.example`) |
 | `WEB_PORT` | `8080` | Port of the web app, bound to localhost (the app has no login) |
 
-The backend's limits and timeouts (lease, retries, pool size, CSV and image limits, …) are environment
+The backend's limits and timeouts (job deadline, retries, pool size, CSV and image limits, …) are environment
 variables too, read by `backend/core/config.py`. `.env.example` lists each one with its default; set them in `.env`.
 
 **Troubleshooting.** On Linux the containers run as uid 10001 and need read access to the data
@@ -218,7 +218,7 @@ Limits to know: indexed files are treated as immutable. The axial view reads the
 are replaced in place, re-index the folder (DICOM gives changed instances new UIDs, so this is rare). The sagittal
 view is the middle column only, and one analyzed version is kept per series (the last success to commit). Besides DICOM,
 a series folder may hold only documents and pictures (`.txt`, `.md`, `.pdf`, `.csv`, `.json`, `.xml`, `.html`,
-`.jpg`, `.png`, `.gif`, `.bmp`, `.log`) and system files (dotfiles, `Thumbs.db`, `desktop.ini`); DICOM objects
+`.jpg`, `.png`, `.gif`, `.bmp`, `.log`) and dotfiles such as `.DS_Store`; DICOM objects
 without pixels, such as a DICOMDIR or a report, are skipped too. Any other file that cannot be read fails the
 series, because DICOM slices often have no extension and a truncated one must not shorten the volume silently.
 See `docs/design.md` for which parts of the full-service design are implemented.

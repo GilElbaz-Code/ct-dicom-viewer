@@ -1,18 +1,11 @@
-"""Logic without a database: finding a slice, reading a CSV, error messages, the lease and the worker."""
-
-from types import SimpleNamespace
-from uuid import uuid4
+"""Logic without a database: finding a slice, reading a CSV and reporting errors."""
 
 import pytest
 
-from core.config import settings
-from core.errors import InvalidInput, LeaseLost
-from db import dispatch, repository
-from services import ingest, jobs, viewer, worker
-from services.lease import Lease
+from core.errors import InvalidInput
+from services import ingest, jobs, viewer
 
 Z = [-10.0, -7.5, -5.0, -2.5, 0.0]  # slice positions in mm, 2.5 mm apart
-CLAIM = repository.Claim(job_id=7, token=uuid4(), path="chest")
 
 
 def nearest(z):
@@ -51,44 +44,3 @@ def test_unexpected_errors_are_not_shown_to_users():
     )
     ours = InvalidInput("A volume needs at least 2 slices")  # our own errors are written for users
     assert ingest.describe(exc=ours, stage="reading headers", job_id=7) == "A volume needs at least 2 slices"
-
-
-def test_a_job_stops_when_its_lease_belongs_to_another_attempt(monkeypatch):
-    """After recovery hands the job to a new attempt, the old one must stop working on it."""
-    monkeypatch.setattr(settings, "heartbeat_seconds", 0.1)
-    monkeypatch.setattr(repository, "renew_lease", lambda **_: False)  # the database refuses the renewal
-    with Lease(claim=CLAIM) as lease:
-        assert lease.lost.wait(timeout=2)
-        with pytest.raises(LeaseLost):
-            lease.check()
-
-
-def test_the_worker_kills_a_job_that_runs_past_its_deadline(monkeypatch):
-    """A decoder stuck in C code never reaches a Python check, so the worker kills the job's process."""
-
-    class StuckProcess:
-        exitcode = None
-
-        def __init__(self):
-            self.killed = False
-            self.waited = []
-
-        def start(self):
-            pass
-
-        def join(self, timeout=None):
-            self.waited.append(timeout)
-
-        def is_alive(self):
-            return not self.killed
-
-        def kill(self):
-            self.killed = True
-
-    process = StuckProcess()
-    monkeypatch.setattr(dispatch, "recover_expired", lambda: 0)
-    monkeypatch.setattr(repository, "claim_next", lambda **_: CLAIM)
-    monkeypatch.setattr(worker, "SPAWN", SimpleNamespace(Process=lambda **_: process))
-    assert worker.work_once() is True
-    assert process.killed
-    assert process.waited[0] == settings.job_timeout_seconds

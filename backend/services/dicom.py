@@ -1,7 +1,6 @@
 """DICOM reading and image rendering: plain functions on files and numpy arrays. No database, no HTTP."""
 
 import io
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
@@ -12,7 +11,9 @@ import pydicom
 from PIL import Image
 from pydicom.dataset import Dataset
 from pydicom.errors import InvalidDicomError
+from pydicom.multival import MultiValue
 from pydicom.pixels.processing import apply_modality_lut
+from pydicom.valuerep import DSfloat
 
 from core.config import settings
 from core.errors import InvalidInput
@@ -25,23 +26,20 @@ REQUIRED_TAGS = ("SeriesInstanceUID", "ImagePositionPatient", "ImageOrientationP
 ANCILLARY_SUFFIXES = frozenset(
     {".txt", ".md", ".pdf", ".csv", ".json", ".xml", ".html", ".htm", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".log"}
 )
-ANCILLARY_NAMES = frozenset({"thumbs.db", "desktop.ini"})  # written by file browsers
 
-# The byte format of a stored sagittal plane, kept next to it in series.sagittal_encoding.
-SAGITTAL_ENCODINGS: dict[str, np.dtype] = {
-    "float32le": np.dtype("<f4"),  # keeps fractional HU from RescaleSlope/Intercept
-}
+# The byte format of a stored sagittal plane, kept next to it in series.sagittal_encoding (the only one schema allows).
 SAGITTAL_ENCODING = "float32le"
+SAGITTAL_DTYPE = np.dtype("<f4")  # keeps fractional HU from RescaleSlope/Intercept
 
 
 @dataclass(frozen=True, slots=True)
 class SliceHeader:
     """The per-file tags validate_geometry checks, kept from the one header read (values as pydicom gives them)."""
 
-    position: Any  # ImagePositionPatient
-    orientation: Any  # ImageOrientationPatient
+    position: MultiValue[DSfloat]  # ImagePositionPatient: x, y, z of the first pixel, in mm
+    orientation: MultiValue[DSfloat]  # ImageOrientationPatient: row and column direction cosines
     modality: str | None
-    frames: Any  # NumberOfFrames, default 1
+    frames: int  # NumberOfFrames; 1 when absent or empty
     photometric: str | None
     rows: int
     columns: int
@@ -67,8 +65,8 @@ class SeriesInfo:
     headers: list[SliceHeader] = field(default_factory=list, repr=False)  # same order; not stored in the database
 
 
-def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
-    """Extract headers; ingestion defers geometry validation until metadata has been committed."""
+def read_series(directory: Path) -> SeriesInfo:
+    """Extract headers. validate_geometry runs separately, after ingestion commits them, so they stay searchable."""
     slices: list[tuple[float, Path, SliceHeader]] = []
     first: Dataset | None = None  # series-level tags come from the first image file in name order
     series_uids: set[str] = set()
@@ -102,7 +100,7 @@ def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
             position=ds.ImagePositionPatient,
             orientation=ds.ImageOrientationPatient,
             modality=ds.get("Modality"),
-            frames=ds.get("NumberOfFrames", 1),
+            frames=frame_count(ds=ds),
             photometric=ds.get("PhotometricInterpretation"),
             rows=int(ds.Rows),
             columns=int(ds.Columns),
@@ -126,7 +124,7 @@ def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
         value = first.get(keyword)
         return float(value) if value not in (None, "") else None
 
-    info = SeriesInfo(
+    return SeriesInfo(
         series_uid=str(first.SeriesInstanceUID),
         study_uid=str(first.get("StudyInstanceUID", "")),
         patient_id=first.get("PatientID") or None,
@@ -143,15 +141,11 @@ def read_series(directory: Path, *, validate: bool = True) -> SeriesInfo:
         files=[str(path) for _, path, _ in slices],
         headers=[header for _, _, header in slices],
     )
-    if validate:
-        validate_geometry(info=info)
-    return info
 
 
 def is_ancillary(*, path: Path) -> bool:
-    """A document, picture or system file (.DS_Store and other dotfiles) filed next to the slices."""
-    name = path.name.lower()
-    return path.suffix.lower() in ANCILLARY_SUFFIXES or name in ANCILLARY_NAMES or name.startswith(".")
+    """A document, picture or dotfile (such as .DS_Store) filed next to the slices."""
+    return path.suffix.lower() in ANCILLARY_SUFFIXES or path.name.startswith(".")
 
 
 def check_deidentified(*, ds: Dataset, name: str) -> None:
@@ -162,6 +156,12 @@ def check_deidentified(*, ds: Dataset, name: str) -> None:
         raise InvalidInput(
             f"{name} has patient details burned into the pixels (BurnedInAnnotation is YES); anonymize it first"
         )
+
+
+def frame_count(*, ds: Dataset) -> int:
+    """NumberOfFrames, or 1 when the tag is absent or empty. Not `or 1`: a stated 0 must stay 0 and be rejected."""
+    value = ds.get("NumberOfFrames")
+    return 1 if value in (None, "") else int(value)
 
 
 def is_image(*, ds: Dataset) -> bool:
@@ -194,7 +194,7 @@ def validate_geometry(*, info: SeriesInfo) -> None:
             raise InvalidInput(
                 "The series is not axial in the supported orientation; oblique or flipped data needs resampling"
             )
-        if header.modality != "CT" or int(header.frames) != 1:
+        if header.modality != "CT" or header.frames != 1:
             raise InvalidInput("The viewer supports single-frame CT images only")
         if header.photometric != "MONOCHROME2":
             raise InvalidInput("The viewer supports MONOCHROME2 images only")
@@ -228,19 +228,17 @@ def load_hu(path: str) -> np.ndarray:
     with open_slice(path=Path(path)) as stream:
         ds = pydicom.dcmread(fp=stream)
     check_frame_size(rows=int(ds.Rows), columns=int(ds.Columns))
-    if int(ds.get("NumberOfFrames", 1)) != 1:
+    if frame_count(ds=ds) != 1:
         raise InvalidInput("The viewer supports single-frame CT images only")
     return apply_modality_lut(arr=ds.pixel_array, ds=ds)
 
 
-def sagittal(files: list[str], rows: int, columns: int, *, check: Callable[[], None] | None = None) -> np.ndarray:
+def sagittal(files: list[str], rows: int, columns: int) -> np.ndarray:
     """The analysis: one pass over the pixels, keeping the middle column of every slice -> (num_slices, rows).
 
     Stored as SAGITTAL_ENCODING (float32): fractional HU stay as they are, as in the axial view."""
-    plane = np.empty((len(files), rows), dtype=SAGITTAL_ENCODINGS[SAGITTAL_ENCODING])
+    plane = np.empty((len(files), rows), dtype=SAGITTAL_DTYPE)
     for i, path in enumerate(files):
-        if check is not None:
-            check()
         try:
             hu = load_hu(path=path)
         except (OSError, MemoryError, InvalidInput):
@@ -257,10 +255,9 @@ def sagittal(files: list[str], rows: int, columns: int, *, check: Callable[[], N
 
 def decode_plane(data: bytes, encoding: str | None, num_slices: int, rows: int) -> np.ndarray:
     """A stored sagittal plane, read in the format recorded next to it."""
-    dtype = SAGITTAL_ENCODINGS.get(encoding or "")
-    if dtype is None or len(data) != num_slices * rows * dtype.itemsize:
+    if encoding != SAGITTAL_ENCODING or len(data) != num_slices * rows * SAGITTAL_DTYPE.itemsize:
         raise InvalidInput("The stored sagittal plane is unreadable; index the series again")
-    return np.frombuffer(data, dtype=dtype).reshape(num_slices, rows)
+    return np.frombuffer(data, dtype=SAGITTAL_DTYPE).reshape(num_slices, rows)
 
 
 def axial_size(*, rows: int, columns: int, row_mm: float, column_mm: float) -> tuple[int, int]:

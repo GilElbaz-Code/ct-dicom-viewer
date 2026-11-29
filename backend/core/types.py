@@ -73,7 +73,7 @@ class AxialRecord(TypedDict):
 
 class SagittalRecord(TypedDict):
     sagittal: bytes | None
-    sagittal_encoding: str | None  # a key of dicom.SAGITTAL_ENCODINGS
+    sagittal_encoding: str | None  # dicom.SAGITTAL_ENCODING
     num_slices: int
     rows: int
     pixel_spacing: list[float] | None
