@@ -15,7 +15,8 @@ and view any series as an axial slice at a chosen location next to a sagittal vi
 
 ## Run it from scratch
 
-Needs only Docker with Compose v2 (Docker Desktop, or Docker Engine 24+).
+Needs only Docker with Compose 2.24 or newer (any current Docker Desktop, or Docker Engine with the Compose plugin).
+Check with `docker compose version`: older versions cannot read the optional `.env` entry in `docker-compose.yml`.
 
 1. Clone the repository. Download the two sample series (the assignment's shared Google Drive folder,
    "Sample DICOM series for the exam") and extract them into `data/` so that each series is its own top-level
