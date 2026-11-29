@@ -13,5 +13,5 @@ class InvalidInput(Exception):
     """The request or the DICOM data cannot be used; the message tells the user why (HTTP 422, or a failed job)."""
 
 
-class LeaseLost(Exception):
+class StaleAttempt(Exception):
     """This attempt no longer has permission to publish changes."""

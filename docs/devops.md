@@ -1,100 +1,62 @@
 # Part 3 · Docker and DevOps
 
-## How the images are built, and why
+## 1. Docker Images
 
-* **[`backend/Dockerfile`](../backend/Dockerfile)** builds one image for the API and the worker; the compose
-  `command` picks the role, so they always run the same code and dependencies. It starts from
-  `python:3.13-slim` and copies in the `uv` binary. `uv sync --frozen` installs exactly the versions in `uv.lock`
-  (locked Python dependencies). Base image tags can change; production builds would pin image digests as well.
-  `pyproject.toml` and `uv.lock` are copied before the code, so the dependency layer is
-  rebuilt only when dependencies change. The process runs as a non-root user (uid 10001).
-* **[`frontend/Dockerfile`](../frontend/Dockerfile)** has two stages: Node builds the React app into static
-  files, then only those files are copied into `nginx:alpine`. The runtime image has no Node and no source, just
-  nginx and ~1 MB of assets.
+**Implemented**
 
-## Where the data and the database live
+* [`backend/Dockerfile`](../backend/Dockerfile): one image for both API and worker; the compose `command` picks
+  the role. Based on `python:3.13-slim`; `uv sync --frozen --no-dev` installs exactly what `uv.lock` pins.
+  Dependencies install before the code is copied, so code edits reuse the cached layer. Runs as non-root.
+* [`frontend/Dockerfile`](../frontend/Dockerfile): `node:24-alpine` builds the React app, then only the static
+  files are copied into `nginx:1.29-alpine`. No Node or source code at runtime.
 
-| What | Where | Lifetime |
-|---|---|---|
-| DICOM files | Host folder `./data` (or `DATA_DIR`), bind-mounted **read-only** at `/data` in `api` and `worker` | Yours; never modified |
-| PostgreSQL data | Named volume `pgdata` | Survives `docker compose down`; deleted by `down -v` |
-| Schema | `backend/schema.sql`, mounted into `/docker-entrypoint-initdb.d` | Applied once, when `pgdata` is empty. There are no migrations: a schema change needs `down -v`, which deletes indexed series and job history (see the README) |
-| Job queue | The `jobs` table in PostgreSQL | Same as the database: a queued job survives any restart |
-| Analysis output (sagittal planes) | In PostgreSQL, on the series row | Same as the database |
+**Proposed:** pin base images by digest.
 
-The `api`, `worker` and `web` containers hold no durable application state. Replacing workers may interrupt
-an attempt; leases and retries recover it. In
-production the database would be a managed PostgreSQL with backups, and DICOM in object
-storage or a network share.
+## 2. Data Persistence
 
-## How the services reach each other
+**Implemented**
 
-All services share the compose network and find each other by service name:
+* **DICOM files:** host folder `./data` (`DATA_DIR`), bind-mounted read-only at `/data` in `api` and `worker`.
+* **PostgreSQL:** named volume `pgdata`, holding series metadata, analysis results and the job queue. It survives
+  container recreation and `docker compose down`; only `down -v` deletes it. `schema.sql` runs once, on an empty
+  volume (no migrations).
+* `api`, `worker` and `web` are stateless. If a worker dies mid-job, another worker can retry after the stored
+  attempt deadline passes (up to 30 minutes by default). PostgreSQL keeps the attempt count and user-visible status.
 
-* The browser talks only to `web`. Its port is published on `127.0.0.1:8080`, because the app has no login.
-* `web`'s nginx sends `/api/*` to `http://api:8000` ([`nginx.conf`](../frontend/nginx.conf)), so the browser sees
-  a single origin (no CORS). nginx resolves `api` through Docker's DNS (`resolver 127.0.0.11`), caching the result
-  for ten seconds, so a recreated container's new IP can be found without restarting `web`.
-* `api` and `worker` reach PostgreSQL at `db:5432` through `DATABASE_URL`, set once in the compose file's shared
-  backend block. There is no other backend service: workers take their jobs from PostgreSQL.
-* Start order follows the healthchecks: `db` must be healthy before the backend services start, and
-  `web` waits for `api`'s `/api/health`.
+**Proposed:** managed PostgreSQL with backups; DICOM on a network share or object storage.
 
-## CI pipeline
+## 3. Service Networking
 
-I would use GitHub Actions with three parallel jobs on every push and pull request:
+**Implemented**
 
-1. **backend:** `uv sync --frozen`, `ruff check`, `ruff format --check`, then `pytest` with a disposable PostgreSQL
-   service container. Setting `TEST_DATABASE_URL` adds the HTTP API and job-queue tests to the synthetic DICOM tests.
-2. **frontend:** `npm ci`, `npm test` and `npm run build`, which type-checks before bundling.
-3. **e2e:** the README's "run it from scratch" on a clean runner. It writes a small synthetic series into
-   `data/`, runs `docker compose up --build --wait`, then goes through nginx: indexes the series, waits for the
-   job to finish, checks that the thinner-than-1.5 mm query finds it and that a location picks the right slice,
-   and fetches both PNGs. A broken Dockerfile, compose file or service wiring fails the pull request.
+* All services share the compose network and reach each other by service name.
+* Only `web` publishes a port, `127.0.0.1:8080`, because the app has no login.
+* nginx serves the UI and proxies `/api/*` to `http://api:8000`: one origin, no CORS.
+* `api` and `worker` connect to `db:5432` via `DATABASE_URL`. Workers poll PostgreSQL for jobs.
+* Healthchecks set start order: `db` before `api` and `worker`, `api` before `web`.
 
-This pipeline is a proposal; a GitHub Actions workflow is not included in the submission.
+## 4. CI Pipeline and Secrets
 
-For a deployed service, CD on `main` would push both images to a registry tagged with the commit
-SHA and deploy that tag to staging. The same smoke test runs there, then the same tag
-is promoted to production. Dependabot or Renovate keeps dependencies current, and Trivy scans the images.
+**Implemented:** no CI workflow yet. The only secret, `POSTGRES_PASSWORD`, comes from a git-ignored `.env`; without
+one, compose falls back to a dev default (`ctviewer`). Images contain no secrets.
 
-## Scaling
+**Proposed:** GitHub Actions on every push and pull request:
 
-`api`, `worker` and `web` hold no state, so they scale by adding replicas. Locally:
-`docker compose up -d --scale worker=6`. PostgreSQL holds the state and does not: it is one primary that scales
-vertically, or becomes a managed service.
+1. **Backend:** `ruff check`, `ruff format --check`, `pytest` against a PostgreSQL service container.
+2. **Frontend:** `npm run lint`, `npm test`, `npm run build`.
+3. **Images:** `docker compose up --build --wait`, then a smoke test through nginx.
+4. **On `main`:** push images to a registry, tagged with the commit SHA.
 
-| Component | How it scales | Where the limit is, and the next step |
-|---|---|---|
-| `worker` | One job at a time per worker, in a process of its own. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, so they never wait for each other or take the same job; an idle worker polls every two seconds. Only one attempt holds a valid PostgreSQL lease; stale attempts cannot commit. Retries can execute a job again, and lease expiry can briefly overlap physical execution. | Each job process has a pool capped at 10 connections. Budget connections across API and workers before increasing replicas; add PgBouncer if needed. Shared storage bandwidth limits throughput long before the queue does. |
-| `api` | Stateless replicas behind nginx, each running two uvicorn processes (`--workers 2` in the Dockerfile). | PNG rendering uses CPU, and parsing a slice holds the GIL, so threads overlap only part of it; a second process gave about 1.4× the throughput under concurrent requests. Each process has its own pool of up to `POOL_SIZE` connections; count them in the connection budget. The UI requests images with `v=updated_at`, which names one version, so they are sent `Cache-Control: private, max-age=31536000, immutable`. A change to rendering therefore reaches those browsers only after a re-index. Without `v`, a URL shows whatever version is current and is cached for five minutes (`max-age=300`). Shared caches must not store either. A stale request reaching the API gets 409 with `no-store`, triggering a viewer refresh. |
-| `db` | Vertical first. A managed PostgreSQL with a read replica for search. | Sagittal planes (float32, ~700 KB each) in `bytea` move to object storage at about a million series, while "description contains" search already has `pg_trgm` indexes. See the README. |
+Registry credentials live in GitHub encrypted secrets; production secrets come from a secret manager, with no fallback.
 
-## Secrets
+## 5. Production Health
 
-* Locally, the only secret is `POSTGRES_PASSWORD`. It goes in `.env`, which is git-ignored; `.env.example`
-  documents it. Compose has a development default so a clean checkout starts with no setup.
-* Images contain no secrets: everything comes from the environment at run time.
-* CI would need none: its PostgreSQL is a throwaway service container. Registry or cloud credentials would be the
-  CI system's encrypted secrets. Deploying to a cloud would use OIDC federation instead of
-  long-lived keys.
-* In production, secrets come from a secret manager (AWS Secrets Manager or Vault) as
-  environment variables or mounted files, and are rotated there.
+**Implemented:** `GET /api/health` (liveness only, no database query) and `pg_isready` healthchecks;
+`restart: unless-stopped`; all services log to stdout, and worker errors include the job id.
 
-## Knowing the service is healthy in production
+**Proposed**
 
-* **Liveness:** `GET /api/health` (the compose healthcheck) and nginx answering on `/`. An external uptime check
-  hits the public URL. `/api/health` only shows the process is up and never touches PostgreSQL.
-  A readiness check would query PostgreSQL, which holds the jobs as well as the metadata. Worker progress is
-  monitored separately, below.
-* **Work is flowing.** The real signal for this service:
-  * Queue depth and the age of the oldest due job (`SELECT count(*), min(run_after) FROM jobs WHERE status = 'queued'`).
-  * Expired leases (`status = 'running' AND lease_expires_at < now()`): a few mean workers died and were recovered;
-    a growing number means no worker is running recovery.
-  * Jobs by status, and the failure ratio over the last hour (`SELECT status, count(*) FROM jobs ...`).
-  * Job duration. Alert when the oldest queued job is older than a few minutes, or when failures jump.
-* **API:** request rate, p95 latency and 5xx rate per route, from nginx or uvicorn logs into
-  Prometheus/Grafana or the cloud provider's monitoring.
-* **Resources:** PostgreSQL connections, disk and replication lag; worker memory; disk free on DICOM storage.
-* **Logs:** all containers log to stdout (`docker compose logs api worker`); in production they are shipped to a
-  central store, with the job id in worker log lines.
+* A readiness check that queries PostgreSQL.
+* Queue and worker health from the `jobs` table: queued count, oldest due job, expired attempts, failures per hour.
+* API request rate, p95 latency and 5xx rate from nginx logs.
+* Central logs, with alerts on queue wait over a few minutes, failure spikes, 5xx errors and low disk.

@@ -95,7 +95,7 @@ def axial_png(series_id: int, index: int, width: float, level: float, version: d
     try:
         return dicom.window_png(hu=dicom.load_hu(path=path), width=width, level=level, size=size)
     except FileNotFoundError:
-        logger.warning("Slice file missing for series %s: %s", series_id, path)
+        logger.warning(f"Slice file missing for series {series_id}: {path}")
         raise NotFound("The slice file is no longer in the data directory; index the series again") from None
 
 

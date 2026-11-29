@@ -114,6 +114,28 @@ def test_metadata_stays_searchable_when_analysis_fails(client, make_series, monk
     assert series["analysis_available"] is False
 
 
+def test_a_failed_reindex_preserves_the_previous_viewer_version(client, make_series, monkeypatch):
+    make_series("chest", n=5)
+    index(client, "chest")
+    [original] = client.get("/api/series").json()
+    url = f"/api/series/{original['id']}"
+    params = {"v": original["updated_at"]}
+    plane = client.get(f"{url}/sagittal", params=params)
+    assert plane.status_code == 200
+    # Same SeriesInstanceUID in a different folder, with a different slice list.
+    make_series("replacement", n=3)
+
+    def bad_pixels(**_):
+        raise InvalidInput("Corrupt replacement pixels")
+
+    monkeypatch.setattr(dicom, "sagittal", bad_pixels)
+    index(client, "replacement")
+    latest = client.get("/api/jobs").json()[0]
+    assert (latest["status"], latest["error"]) == ("failed", "Corrupt replacement pixels")
+    assert client.get(url).json() == original
+    assert client.get(f"{url}/sagittal", params=params).content == plane.content
+
+
 def test_a_viewer_showing_an_old_version_gets_409_instead_of_mixed_images(client, make_series, tmp_path):
     """Indexing a folder again changes its slice list. A request naming the old version gets 409, so the viewer
     reloads instead of pairing an old slice list with a new image. So the browser may keep a versioned image for

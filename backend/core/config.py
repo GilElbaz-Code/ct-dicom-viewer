@@ -9,12 +9,7 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     database_url: str = "postgresql://ctviewer:ctviewer@localhost:5432/ctviewer"
     data_dir: Path = Path("/data")  # the DICOM library; every submitted path must be inside it
-    lease_seconds: int = Field(default=120, ge=10)
-    heartbeat_seconds: int = Field(default=20, ge=1)
-    heartbeat_join_seconds: float = Field(default=5, gt=0)  # leaving a lease waits this long for a renewal in flight
     job_timeout_seconds: int = Field(default=1800, ge=1)
-    # The job stops itself at this share of JOB_TIMEOUT_SECONDS, so the timeout is recorded under a valid lease.
-    deadline_share: float = Field(default=0.95, gt=0, lt=1)
     max_attempts: int = Field(default=3, ge=1)
     retry_delay_seconds: int = Field(default=30, ge=1)
     poll_seconds: float = Field(default=2, gt=0)  # how often an idle worker looks for a due job

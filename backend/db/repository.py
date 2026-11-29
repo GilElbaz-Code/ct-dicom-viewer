@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from time import monotonic
 from typing import Any, LiteralString, cast
 from uuid import UUID
 
@@ -10,7 +11,7 @@ from psycopg import Connection
 from psycopg.rows import DictRow
 
 from core.config import settings
-from core.errors import LeaseLost
+from core.errors import StaleAttempt
 from core.types import AxialRecord, JobRecord, PositionRecord, SagittalRecord, SeriesRecord
 from db.pool import pool
 
@@ -23,6 +24,25 @@ SERIES_COLUMNS = """
     sagittal IS NOT NULL AS analysis_available,
     cardinality(z_positions) AS num_slices, z_positions[1] AS z_min, z_positions[cardinality(z_positions)] AS z_max
 """
+
+# Every header column of a series row, in schema order. Constants, so building SQL from them is safe.
+SERIES_FIELDS = (
+    "series_uid", "study_uid", "patient_id", "study_description", "series_description", "modality", "pixel_spacing",
+    "slice_thickness", "spacing_between_slices", "slice_spacing", "rows", "columns", "z_positions", "files",
+    "source_path", "sagittal", "sagittal_encoding",
+)  # fmt: skip
+
+# The version check is part of each image or location query, so the data and its version come from one snapshot.
+# Without a version (a client that does not send one) every row is current.
+CURRENT = "coalesce(updated_at = %(version)s::timestamptz, true) AS current"
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    job_id: int
+    token: UUID
+    path: str
+    deadline: float  # monotonic time in the supervising worker
 
 
 # --- jobs ---------------------------------------------------------------------------------------
@@ -63,35 +83,26 @@ def where(filters: Mapping[LiteralString, object]) -> LiteralString:
     return " AND ".join(condition for condition, value in filters.items() if value is not None) or "TRUE"
 
 
-@dataclass(frozen=True, slots=True)
-class Claim:
-    job_id: int
-    token: UUID
-    path: str
-
-
 def claim_next(*, token: UUID) -> Claim | None:
-    """Start the oldest due queued job. SKIP LOCKED: workers never wait for each other or take the same job.
-    Recovery, not claiming, requeues expired attempts."""
+    """Claim the oldest due job. A queued retry was authorized when the previous attempt failed."""
     with pool().connection() as conn:
         row = conn.execute(
             "UPDATE jobs SET status = 'running', stage = 'headers', attempt_count = attempt_count + 1, "
-            "attempt_token = %(token)s, attempt_started_at = clock_timestamp(), "
-            # The lease never outlives the hard deadline, so an expired lease alone signals every interrupted attempt.
-            "lease_expires_at = clock_timestamp() + least(%(lease)s, %(timeout)s) * interval '1 second', error = NULL "
+            "attempt_token = %(token)s, attempt_started_at = statement_timestamp(), "
+            "lease_expires_at = statement_timestamp() + %(timeout)s * interval '1 second', error = NULL "
             "WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= clock_timestamp() "
-            "AND attempt_count < %(max)s ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, path",
-            {
-                "token": token,
-                "lease": settings.lease_seconds,
-                "timeout": settings.job_timeout_seconds,
-                "max": settings.max_attempts,
-            },
+            "ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED) "
+            "RETURNING id, path, lease_expires_at - clock_timestamp() AS remaining",
+            {"token": token, "timeout": settings.job_timeout_seconds},
         ).fetchone()
-    return Claim(job_id=row["id"], token=token, path=row["path"]) if row else None
+        if row is None:
+            return None
+        return Claim(
+            job_id=row["id"], token=token, path=row["path"], deadline=monotonic() + row["remaining"].total_seconds()
+        )
 
 
-def require_lease(*, conn: Connection[DictRow], claim: Claim) -> None:
+def require_active_claim(*, conn: Connection[DictRow], claim: Claim) -> None:
     """Lock the job before writes so a stale attempt cannot race recovery or completion."""
     row = conn.execute(
         "SELECT id FROM jobs WHERE id = %s AND status = 'running' AND attempt_token = %s "
@@ -99,36 +110,37 @@ def require_lease(*, conn: Connection[DictRow], claim: Claim) -> None:
         (claim.job_id, claim.token),
     ).fetchone()
     if row is None:
-        raise LeaseLost("The processing lease expired or belongs to another attempt")
-
-
-def renew_lease(*, claim: Claim) -> bool:
-    """Extend a live lease, but never past the attempt's hard deadline: there the next renewal fails."""
-    with pool().connection() as conn:
-        return (
-            conn.execute(
-                "UPDATE jobs SET lease_expires_at = least(clock_timestamp() + %(lease)s * interval '1 second', "
-                "attempt_started_at + %(timeout)s * interval '1 second') "
-                "WHERE id = %(id)s AND attempt_token = %(token)s AND status = 'running' "
-                "AND lease_expires_at > clock_timestamp() RETURNING id",
-                {
-                    "id": claim.job_id,
-                    "token": claim.token,
-                    "lease": settings.lease_seconds,
-                    "timeout": settings.job_timeout_seconds,
-                },
-            ).fetchone()
-            is not None
-        )
+        raise StaleAttempt("The processing attempt expired or was replaced")
 
 
 def finish_failed_attempt(*, claim: Claim, error: str, retryable: bool) -> None:
+    """Record a failure only while its token still owns the job."""
     with pool().connection() as conn:
-        require_lease(conn=conn, claim=claim)
-        settle_attempts(conn=conn, job_ids=[claim.job_id], error=error, retryable=retryable)
+        try:
+            require_active_claim(conn=conn, claim=claim)
+        except StaleAttempt:
+            return  # already settled, or recovery will record the expiry
+        _settle_attempts(conn=conn, job_ids=[claim.job_id], error=error, retryable=retryable)
 
 
-def settle_attempts(*, conn: Connection[DictRow], job_ids: list[int], error: str, retryable: bool) -> None:
+def recover_expired() -> int:
+    """Settle expired running attempts, including those whose supervisor disappeared."""
+    with pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT id FROM jobs WHERE status = 'running' AND lease_expires_at <= clock_timestamp() "
+            "ORDER BY lease_expires_at FOR UPDATE SKIP LOCKED"
+        ).fetchall()
+        if rows:
+            _settle_attempts(
+                conn=conn,
+                job_ids=[row["id"] for row in rows],
+                error="Processing timed out before the attempt recorded an outcome",
+                retryable=True,
+            )
+        return len(rows)
+
+
+def _settle_attempts(*, conn: Connection[DictRow], job_ids: list[int], error: str, retryable: bool) -> None:
     """End failed attempts in one statement: a retryable failure is requeued with exponential backoff until
     MAX_ATTEMPTS, anything else fails the job."""
     conn.execute(
@@ -159,14 +171,6 @@ def settle_attempts(*, conn: Connection[DictRow], job_ids: list[int], error: str
     )
 
 
-# Every header column of a series row, in schema order. Constants, so building SQL from them is safe.
-SERIES_FIELDS = (
-    "series_uid", "study_uid", "patient_id", "study_description", "series_description", "modality", "pixel_spacing",
-    "slice_thickness", "spacing_between_slices", "slice_spacing", "rows", "columns", "z_positions", "files",
-    "source_path", "sagittal", "sagittal_encoding",
-)  # fmt: skip
-
-
 def upsert_series(*, conn: Connection[DictRow], series: dict[str, Any], replace_analyzed: bool) -> int:
     """Write one complete version of a series: headers, slice files and plane always come from the same read."""
     updates = ", ".join(f"{field} = EXCLUDED.{field}" for field in SERIES_FIELDS[1:])
@@ -185,7 +189,7 @@ def upsert_series(*, conn: Connection[DictRow], series: dict[str, Any], replace_
 def save_series_metadata(*, claim: Claim, series: dict[str, Any]) -> int:
     """Make a new series searchable before analysis. An analyzed series keeps its current version meanwhile."""
     with pool().connection() as conn:
-        require_lease(conn=conn, claim=claim)
+        require_active_claim(conn=conn, claim=claim)
         series_id = upsert_series(
             conn=conn, series={**series, "sagittal": None, "sagittal_encoding": None}, replace_analyzed=False
         )
@@ -202,7 +206,7 @@ def save_analysis_and_finish_job(*, claim: Claim, series: dict[str, Any], sagitt
     Concurrent jobs for one SeriesInstanceUID each write a complete version; the last to finish wins.
     """
     with pool().connection() as conn:
-        require_lease(conn=conn, claim=claim)
+        require_active_claim(conn=conn, claim=claim)
         series_id = upsert_series(
             conn=conn, series={**series, "sagittal": sagittal, "sagittal_encoding": encoding}, replace_analyzed=True
         )
@@ -272,11 +276,6 @@ def get_series(series_id: int) -> SeriesRecord | None:
             SeriesRecord | None,
             conn.execute(f"SELECT {SERIES_COLUMNS} FROM series WHERE id = %s", (series_id,)).fetchone(),
         )
-
-
-# The version check is part of each image or location query, so the data and its version come from one snapshot.
-# Without a version (a client that does not send one) every row is current.
-CURRENT = "coalesce(updated_at = %(version)s::timestamptz, true) AS current"
 
 
 def get_positions(series_id: int, version: datetime | None) -> PositionRecord | None:

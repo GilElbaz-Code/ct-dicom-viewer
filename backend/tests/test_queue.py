@@ -3,15 +3,17 @@
 Skipped unless TEST_DATABASE_URL is set: the tests drop and recreate the tables in that database.
 """
 
+from multiprocessing import active_children
 from uuid import uuid4
 
 import pytest
 
 from core.config import settings
-from core.errors import LeaseLost
-from db import dispatch, repository
+from core.errors import StaleAttempt
+from db import repository
 from db.pool import pool
-from tests.conftest import expire, make_due, needs_database
+from services import worker
+from tests.conftest import DATABASE_URL, expire, make_due, needs_database
 
 pytestmark = [needs_database, pytest.mark.usefixtures("database")]
 
@@ -73,17 +75,67 @@ def test_a_job_gives_up_after_its_last_attempt():
 
 
 def test_a_dead_workers_job_is_recovered_and_the_old_attempt_cannot_write():
-    """A dead worker stops renewing its lease, so recovery requeues the job. If the old attempt wakes up later,
-    its token no longer matches, so it cannot overwrite the new attempt's work."""
+    """An expired or replaced attempt cannot publish headers, pixels, or a late failure."""
     job_id = new_job()
     stale = claim()
     assert stale is not None
-    expire(job_id)  # nobody renewed the lease
-    assert dispatch.recover_expired() == 1
+    expire(job_id)
+    with pytest.raises(StaleAttempt):
+        repository.save_series_metadata(claim=stale, series={})
+    assert repository.recover_expired() == 1
+    assert repository.recover_expired() == 0
     assert job(job_id)["status"] == "queued"
     make_due(job_id)
     current = claim()
     assert current is not None
-    with pytest.raises(LeaseLost):
+    with pytest.raises(StaleAttempt):
         repository.save_analysis_and_finish_job(claim=stale, series={}, sagittal=b"", encoding="float32le")
-    assert repository.renew_lease(claim=current) is True
+    repository.finish_failed_attempt(claim=stale, error="Late error", retryable=False)
+    assert job(job_id)["status"] == "running"
+
+
+def test_a_queued_retry_can_finish_after_lowering_max_attempts(monkeypatch):
+    monkeypatch.setattr(settings, "max_attempts", 3)
+    job_id = new_job()
+    first = claim()
+    assert first is not None
+    repository.finish_failed_attempt(claim=first, error="Storage unavailable", retryable=True)
+    monkeypatch.setattr(settings, "max_attempts", 1)
+    make_due(job_id)
+    retry = claim()
+    assert retry is not None and retry.job_id == job_id
+    repository.finish_failed_attempt(claim=retry, error="Storage unavailable", retryable=True)
+    assert job(job_id)["status"] == "failed"
+    assert claim() is None
+
+
+def test_worker_kills_a_blocked_process_and_the_retry_publishes_the_series(make_series, monkeypatch):
+    make_series("chest")
+    # Spawn starts a fresh interpreter. Point the child at the same test database and library.
+    monkeypatch.setenv("DATABASE_URL", DATABASE_URL)
+    monkeypatch.setenv("DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("LOCK_TIMEOUT_MS", "60000")
+    monkeypatch.setenv("STATEMENT_TIMEOUT_MS", "60000")
+    job_id = new_job()
+    with pool().connection() as blocker, monkeypatch.context() as attempt:
+        blocker.execute("LOCK TABLE series IN ACCESS EXCLUSIVE MODE")
+        attempt.setattr(settings, "job_timeout_seconds", 3)
+        assert worker.work_once()
+        assert all(child.name != f"job-{job_id}" for child in active_children())
+    # A backend waiting on the table lock can still hold the job row after the child has died.
+    # Once the blocker releases it, the next recovery pass can settle the abandoned transaction.
+    with pool().connection() as conn:
+        conn.execute("SELECT id FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+    repository.recover_expired()
+    row = job(job_id)
+    assert (row["status"], row["attempt_count"]) == ("queued", 1)
+    assert "timed out" in row["error"]
+    make_due(job_id)
+    assert worker.work_once()
+    with pool().connection() as conn:
+        result = conn.execute(
+            "SELECT j.status, j.attempt_count, s.sagittal IS NOT NULL AS has_plane "
+            "FROM jobs j JOIN series s ON s.id = j.series_id WHERE j.id = %s",
+            (job_id,),
+        ).fetchone()
+    assert result == {"status": "done", "attempt_count": 2, "has_plane": True}
