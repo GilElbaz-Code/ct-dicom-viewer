@@ -14,11 +14,11 @@ import {
   Text,
   Title,
 } from "@mantine/core";
-import { useDebouncedValue } from "@mantine/hooks";
+import { useDebouncedValue, useThrottledValue } from "@mantine/hooks";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type MouseEvent, type SubmitEvent, type ReactNode, useRef, useState } from "react";
+import { type MouseEvent, type SubmitEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { type Series, type SliceTarget, WINDOW_LIMITS, api, axialUrl, imageError, isStale, sagittalUrl } from "../api";
-import { type LocationUnit, locationValue, parseLocation } from "../location";
+import { type LocationUnit, knownIndex, locationValue, parseLocation } from "../location";
 
 const PRESETS = [
   { label: "Soft tissue", width: 400, level: 40 },
@@ -113,18 +113,30 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
         throw error;
       }),
   });
-  const located = useQuery({ ...locateQuery(target), placeholderData: keepPreviousData });
+  // A slider drag sets a target on every step; ask the API for at most one slice per 100 ms of dragging.
+  const requested = useThrottledValue(target, 100);
+  const located = useQuery({ ...locateQuery(requested), placeholderData: keepPreviousData });
   const slice = located.data;
+  // An index already names its image, so the image loads alongside the locate answer instead of after it.
+  const axialIndex = knownIndex(requested, series.num_slices) ?? slice?.index;
 
   // An unsubmitted edit needs its own lookup when switching units. The marker still follows the submitted target.
   const pending = draft && draft.unit !== mode ? parseLocation(draft.unit, draft.value) : undefined;
   const conversion = useQuery({ ...locateQuery(pending ?? target), enabled: pending !== undefined });
   const input = draft?.unit === mode ? draft.value : pending
     ? locationValue(mode, pending, conversion.data)
-    : locationValue(mode, target, located.isPlaceholderData ? undefined : slice);
+    : locationValue(mode, target, located.isPlaceholderData || requested !== target ? undefined : slice);
 
   const [windowing, setWindowing] = useState({ width: 400, level: 40 });
   const [shown] = useDebouncedValue(windowing, 250); // one image request after typing stops, not one per keystroke
+  // Once the slice settles, load its neighbours into the browser cache, so the next step shows at once.
+  const [settled] = useDebouncedValue(axialIndex, 300);
+  useEffect(() => {
+    if (settled === undefined) return;
+    for (const next of [settled - 1, settled + 1]) {
+      if (next >= 0 && next < series.num_slices) new Image().src = axialUrl(series, next, shown.width, shown.level);
+    }
+  }, [series, settled, shown]);
   const preset = PRESETS.find((p) => p.width === windowing.width && p.level === windowing.level)?.label ?? ""; // "": typed values match no preset, so none is highlighted
 
   function selectTarget(next: SliceTarget) {
@@ -213,10 +225,10 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
         <Grid.Col span={{ base: 12, lg: 8 }}>
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="md">
           <Panel title="Axial">
-            {slice && (
+            {axialIndex !== undefined && (
               <>
                 <div className="image">
-                  <ApiImage src={axialUrl(series, slice.index, shown.width, shown.level)} alt={`Axial slice ${slice.index}`} onFailure={stale} />
+                  <ApiImage src={axialUrl(series, axialIndex, shown.width, shown.level)} alt={`Axial slice ${axialIndex}`} onFailure={stale} />
                 </div>
                 <div className="corner top-left">
                   {series.patient_id}
@@ -226,10 +238,12 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
                 <div className="corner bottom-left">
                   W {shown.width} L {shown.level}
                 </div>
-                <div className="corner bottom-right">
-                  Slice {slice.index}
-                  <br />z {mm(slice.z)}
-                </div>
+                {slice && (
+                  <div className="corner bottom-right">
+                    Slice {slice.index}
+                    <br />z {mm(slice.z)}
+                  </div>
+                )}
               </>
             )}
           </Panel>
@@ -259,7 +273,7 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
               label={(index) => `Slice ${index}`}
               aria-label="Slice"
             />
-            <SliceStatus target={target} error={located.error} slice={slice} series={series} />
+            <SliceStatus target={requested} error={located.error} slice={slice} series={series} />
           </Section>
 
           <Section title="Series details">

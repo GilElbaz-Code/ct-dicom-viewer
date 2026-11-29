@@ -1,4 +1,4 @@
-// Typed calls to the FastAPI backend. The types mirror backend/app/api/schemas.py.
+// Typed calls to the FastAPI backend. The types mirror backend/api/schemas.py.
 
 export type JobStatus = "queued" | "running" | "done" | "failed";
 
@@ -60,7 +60,7 @@ export type SeriesFilters = {
 export const PAGE_SIZE = 100;
 export const nextPage = (page: { id: number }[]) => (page.length === PAGE_SIZE ? page[page.length - 1].id : undefined);
 
-// The window/level range the API accepts (Width and Level in backend/app/api/series.py).
+// The window/level range the API accepts (Width and Level in backend/api/series.py).
 export const WINDOW_LIMITS = { width: { min: 1, max: 10000 }, level: { min: -2000, max: 5000 } };
 
 export class ApiError extends Error {
