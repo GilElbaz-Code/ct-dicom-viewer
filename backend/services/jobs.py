@@ -25,11 +25,6 @@ def submit_csv(content: bytes, batch_id: UUID | None = None) -> list[JobRecord]:
     )
 
 
-def parse_csv(content: bytes) -> list[str]:
-    """The paths alone, in order."""
-    return [path for _, path in parse_csv_rows(content=content)]
-
-
 def parse_csv_rows(content: bytes) -> list[tuple[int, str]]:
     """(row, path) per DICOM directory, in the first column. A 'path' header row and blank rows are skipped but
     counted: row is the 1-based row number a spreadsheet shows, so a failed job points at its line in the file.
