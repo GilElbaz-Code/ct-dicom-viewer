@@ -6,18 +6,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, Form, HTTPException, UploadFile
 
-from api.schemas import BAD_PATH, INVALID, BeforeId, Job, Limit, SubmitPath
+from api.schemas import BAD_PATH, INVALID, BeforeId, Directory, Job, Limit, SubmitPath
 from core.config import settings
 from core.errors import InvalidInput
-from core.types import JobRecord
+from core.types import DirectoryRecord, JobRecord
 from services import jobs
 
 router = APIRouter(prefix="/api", tags=["jobs"])
 
 
-@router.get("/directories", status_code=HTTPStatus.OK, response_model=list[str])
-def list_directories() -> list[str]:
-    """Folders in the data directory, offered in the UI."""
+@router.get("/directories", status_code=HTTPStatus.OK, response_model=list[Directory])
+def list_directories() -> list[DirectoryRecord]:
+    """Folders in the data directory, offered in the UI, each marked if already indexed."""
     return jobs.library_directories()
 
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "vitest";
 import { knownIndex, locationValue, parseLocation } from "../src/location.ts";
 
 test("switching units and pressing Show retains the lower slice chosen at a midpoint", () => {

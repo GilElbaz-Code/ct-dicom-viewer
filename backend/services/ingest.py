@@ -29,7 +29,8 @@ def run(claim: repository.Claim) -> None:
             series = {f.name: getattr(info, f.name) for f in fields(info) if f.name != "headers"}
             # Stored relative to DATA_DIR, so the library can be mounted elsewhere without re-indexing.
             series["files"] = [Path(f).relative_to(settings.data_dir.resolve()).as_posix() for f in info.files]
-            series["source_path"] = claim.path
+            # Resolved, so "x", "x/" and "./x" all record folder "x": the folder list matches it to mark it indexed.
+            series["source_path"] = directory.relative_to(settings.data_dir.resolve()).as_posix()
             stage = "saving the series"
             repository.save_series_metadata(claim=claim, series=series)
             stage = "decoding pixels"

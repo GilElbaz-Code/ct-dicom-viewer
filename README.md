@@ -123,7 +123,7 @@ Interactive documentation: **http://localhost:8080/api/docs**.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/directories` | Folders in the data directory |
+| `GET /api/directories` | Folders in the data directory, each marked `indexed` once its series is analyzed |
 | `POST /api/jobs` `{"path": "…"}` | Index one folder; a folder outside `data/` or not found gets 400 and no job |
 | `POST /api/batches` (CSV upload, optional form field `batch_id`) | Index every folder listed in a CSV; one job per row |
 | `GET /api/jobs?batch_id=&before_id=&limit=` | Jobs, newest first, with the reason for each failure |
@@ -179,7 +179,8 @@ uv run uvicorn main:app --reload          # API on :8000 (needs DATABASE_URL, DA
 uv run python -m services.worker          # worker: without it jobs stay queued
 
 cd ../frontend
-npm ci && npm test                        # slice-location regressions (Node 24)
+npm ci && npm test                        # slice-location and page regressions (vitest, jsdom)
+npm run lint                              # oxlint, with the React hooks rules as errors
 npm run dev                               # UI on http://localhost:5173, forwards /api to :8000
 ```
 

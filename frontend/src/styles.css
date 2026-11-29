@@ -1,4 +1,4 @@
-/* Only what Mantine does not cover: the black image frames and the overlays drawn on top of the images. */
+/* Only what Mantine does not cover: the black image frames, the overlays drawn on top of the images, two list rules. */
 
 :root {
   /* The window minus header, toolbar and panel title, so the viewer fits without scrolling. */
@@ -69,3 +69,9 @@
 
 /* The sagittal view picks a slice on click. */
 .pickable { cursor: crosshair; }
+
+/* A thin rule between the folders on the Jobs page. */
+.folder-row { border-bottom: 1px solid var(--mantine-color-dark-4); }
+
+/* Long UIDs and paths break instead of widening the details column. */
+.wrap-anywhere { overflow-wrap: anywhere; }

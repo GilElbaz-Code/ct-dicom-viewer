@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from core.config import settings
 from core.errors import InvalidInput
-from core.types import JobRecord
+from core.types import DirectoryRecord, JobRecord
 from db import repository
 from services import ingest
 
@@ -68,9 +68,11 @@ def list_jobs(batch_id: UUID | None, before_id: int | None, limit: int) -> list[
     return repository.list_jobs(batch_id=batch_id, before_id=before_id, limit=limit)
 
 
-def library_directories() -> list[str]:
-    """Folders directly under DATA_DIR: the directories the UI offers to index."""
+def library_directories() -> list[DirectoryRecord]:
+    """Folders directly under DATA_DIR: the directories the UI offers to index, each marked if already indexed."""
     root = settings.data_dir
     if not root.is_dir():
         return []
-    return sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    names = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    indexed = repository.analyzed_folders(folders=names)
+    return [{"name": name, "indexed": name in indexed} for name in names]

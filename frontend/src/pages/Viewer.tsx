@@ -15,9 +15,20 @@ import {
   Title,
 } from "@mantine/core";
 import { useDebouncedValue, useThrottledValue } from "@mantine/hooks";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type MouseEvent, type SubmitEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { type Series, type SliceTarget, WINDOW_LIMITS, api, axialUrl, imageError, isStale, sagittalUrl } from "../api";
+import {
+  ApiError,
+  type Located,
+  type Series,
+  type SliceTarget,
+  WINDOW_LIMITS,
+  api,
+  axialUrl,
+  imageError,
+  isStale,
+  sagittalUrl,
+} from "../api";
 import { type LocationUnit, knownIndex, locationValue, parseLocation } from "../location";
 
 const PRESETS = [
@@ -31,14 +42,19 @@ const mm = (value: number | null) => (value === null ? "Not in header" : `${Numb
 
 interface Props {
   seriesId: number | null;
-  onSelect: (id: number) => void;
+  onSelect: (id: number | null) => void;
   onGoToJobs: () => void;
 }
 
 export function Viewer({ seriesId, onSelect, onGoToJobs }: Props) {
   const list = useQuery({ queryKey: ["series", "all"], queryFn: () => api.searchSeries({}) });
   const id = seriesId ?? list.data?.[0]?.id ?? null;
-  const series = useQuery({ queryKey: ["series", id], queryFn: () => api.getSeries(id!), enabled: id !== null });
+  const series = useQuery({ queryKey: ["series", id], queryFn: id === null ? skipToken : () => api.getSeries(id) });
+  // The saved series is gone (e.g. the database was reset): forget it, so the newest series opens instead of an error.
+  const missing = seriesId !== null && series.error instanceof ApiError && series.error.status === 404;
+  useEffect(() => {
+    if (missing) onSelect(null);
+  }, [missing, onSelect]);
   const queryClient = useQueryClient();
   // A location or image request found a newer version: reload the metadata. Its new updated_at changes the
   // SeriesView key, so the view remounts and every slice, image URL and pending answer of the old version is dropped.
@@ -60,16 +76,17 @@ export function Viewer({ seriesId, onSelect, onGoToJobs }: Props) {
   const choices = [...(list.data ?? [])];
   if (series.data && !choices.some((s) => s.id === series.data.id)) choices.push(series.data);
 
+  const error = list.error ?? series.error;
   const picker = (
     <Select
       label="Series"
       placeholder="Choose a series"
       searchable
       w={360}
-      value={id === null ? null : String(id)}
-      onChange={(value) => value && onSelect(Number(value))}
+      value={id}
+      onChange={(value) => value !== null && onSelect(value)}
       data={choices.map((s) => ({
-        value: String(s.id),
+        value: s.id,
         label: `${s.study_description ?? "No study description"}: ${s.series_description ?? "no series description"} (${s.num_slices} slices)`,
       }))}
     />
@@ -77,18 +94,22 @@ export function Viewer({ seriesId, onSelect, onGoToJobs }: Props) {
 
   return (
     <Stack gap="md">
-      {(list.error ?? series.error) && <Alert color="red">{(list.error ?? series.error)!.message}</Alert>}
+      {error && <Alert color="red">{error.message}</Alert>}
       {/* The key resets the slice and window when another series (or a re-indexed one) is shown. */}
-      {series.data?.analysis_available
-        ? <SeriesView key={`${series.data.id}-${series.data.updated_at}`} series={series.data} picker={picker} onStale={reload} />
-        : <Stack maw={520}>
-            {picker}
-            {series.data && <>
+      {series.data?.analysis_available ? (
+        <SeriesView key={`${series.data.id}-${series.data.updated_at}`} series={series.data} picker={picker} onStale={reload} />
+      ) : (
+        <Stack maw={520}>
+          {picker}
+          {series.data && (
+            <>
               <Alert color="yellow">Metadata is indexed, but analysis is not available. Check Jobs for progress or the failure reason.</Alert>
               <Button variant="light" onClick={onGoToJobs}>Go to jobs</Button>
               <Metadata series={series.data} />
-            </>}
-          </Stack>}
+            </>
+          )}
+        </Stack>
+      )}
     </Stack>
   );
 }
@@ -146,8 +167,8 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
 
   function show(event: SubmitEvent) {
     event.preventDefault();
-    const requested = parseLocation(mode, input);
-    if (requested) selectTarget(requested);
+    const next = parseLocation(mode, input);
+    if (next) selectTarget(next);
   }
 
   // Sagittal image rows run from the highest z (top) to the lowest; the line goes through the middle of the slice's row.
@@ -170,7 +191,7 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
             <SegmentedControl
               aria-label="Location unit"
               value={mode}
-              onChange={(value) => setMode(value as LocationUnit)}
+              onChange={setMode}
               data={[
                 { value: "mm", label: "z (mm)" },
                 { value: "index", label: "Index" },
@@ -202,86 +223,82 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
             }}
             data={PRESETS.map((p) => p.label)}
           />
-          <NumberInput
-            w={90}
-            label="Width"
-            {...WINDOW_LIMITS.width}
-            clampBehavior="strict"
-            value={windowing.width}
-            onChange={(v) => typeof v === "number" && inRange(v, WINDOW_LIMITS.width) && setWindowing((w) => ({ ...w, width: v }))}
-          />
-          <NumberInput
-            w={90}
-            label="Level"
-            {...WINDOW_LIMITS.level}
-            clampBehavior="strict"
-            value={windowing.level}
-            onChange={(v) => typeof v === "number" && inRange(v, WINDOW_LIMITS.level) && setWindowing((w) => ({ ...w, level: v }))}
-          />
+          {/* "strict" rejects any typed or pasted value outside the range the API accepts. */}
+          {(["width", "level"] as const).map((key) => (
+            <NumberInput
+              key={key}
+              w={90}
+              label={key === "width" ? "Width" : "Level"}
+              {...WINDOW_LIMITS[key]}
+              clampBehavior="strict"
+              value={windowing[key]}
+              onChange={(v) => typeof v === "number" && setWindowing((w) => ({ ...w, [key]: v }))}
+            />
+          ))}
         </Group>
       </Group>
 
       <Grid gap="lg">
         <Grid.Col span={{ base: 12, lg: 8 }}>
-        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="md">
-          <Panel title="Axial">
-            {axialIndex !== undefined && (
-              <>
-                <div className="image">
-                  <ApiImage src={axialUrl(series, axialIndex, shown.width, shown.level)} alt={`Axial slice ${axialIndex}`} onFailure={stale} />
-                </div>
-                <div className="corner top-left">
-                  {series.patient_id}
-                  <br />
-                  {series.study_description}
-                </div>
-                <div className="corner bottom-left">
-                  W {shown.width} L {shown.level}
-                </div>
-                {slice && (
-                  <div className="corner bottom-right">
-                    Slice {slice.index}
-                    <br />z {mm(slice.z)}
+          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="md">
+            <Panel title="Axial">
+              {axialIndex !== undefined && (
+                <>
+                  <div className="image">
+                    <ApiImage src={axialUrl(series, axialIndex, shown.width, shown.level)} alt={`Axial slice ${axialIndex}`} onFailure={stale} />
                   </div>
-                )}
-              </>
-            )}
-          </Panel>
-          <Panel title="Sagittal, mid-volume · click to pick a slice">
-            <div className="image pickable" onClick={pickSlice}>
-              <ApiImage src={sagittalUrl(series, shown.width, shown.level)} alt="Sagittal view with the chosen slice marked" onFailure={stale}>
-                {slice && lineTop !== null && (
-                  <div className="slice-line" style={{ top: `${lineTop}%` }}>
-                    <span>{mm(slice.z)}</span>
+                  <div className="corner top-left">
+                    {series.patient_id}
+                    <br />
+                    {series.study_description}
                   </div>
-                )}
-              </ApiImage>
-            </div>
-          </Panel>
-        </SimpleGrid>
-      </Grid.Col>
+                  <div className="corner bottom-left">
+                    W {shown.width} L {shown.level}
+                  </div>
+                  {slice && (
+                    <div className="corner bottom-right">
+                      Slice {slice.index}
+                      <br />z {mm(slice.z)}
+                    </div>
+                  )}
+                </>
+              )}
+            </Panel>
+            <Panel title="Sagittal, mid-volume · click to pick a slice">
+              <div className="image pickable" onClick={pickSlice}>
+                <ApiImage src={sagittalUrl(series, shown.width, shown.level)} alt="Sagittal view with the chosen slice marked" onFailure={stale}>
+                  {slice && lineTop !== null && (
+                    <div className="slice-line" style={{ top: `${lineTop}%` }}>
+                      <span>{mm(slice.z)}</span>
+                    </div>
+                  )}
+                </ApiImage>
+              </div>
+            </Panel>
+          </SimpleGrid>
+        </Grid.Col>
 
-      <Grid.Col span={{ base: 12, lg: 4 }}>
-        <Stack gap="lg">
-          <Section title="Slice">
-            <Slider
-              color="yellow"
-              min={0}
-              max={series.num_slices - 1}
-              value={"index" in target ? target.index : (slice?.index ?? 0)}
-              onChange={(index) => selectTarget({ index })}
-              label={(index) => `Slice ${index}`}
-              aria-label="Slice"
-            />
-            <SliceStatus target={requested} error={located.error} slice={slice} series={series} />
-          </Section>
+        <Grid.Col span={{ base: 12, lg: 4 }}>
+          <Stack gap="lg">
+            <Section title="Slice">
+              <Slider
+                color="yellow"
+                min={0}
+                max={series.num_slices - 1}
+                value={"index" in target ? target.index : (slice?.index ?? 0)}
+                onChange={(index) => selectTarget({ index })}
+                label={(index) => `Slice ${index}`}
+                aria-label="Slice"
+              />
+              <SliceStatus target={requested} error={located.error} slice={slice} series={series} />
+            </Section>
 
-          <Section title="Series details">
-            <Metadata series={series} />
-          </Section>
-        </Stack>
-      </Grid.Col>
-    </Grid>
+            <Section title="Series details">
+              <Metadata series={series} />
+            </Section>
+          </Stack>
+        </Grid.Col>
+      </Grid>
     </Stack>
   );
 }
@@ -289,7 +306,7 @@ function SeriesView({ series, picker, onStale }: { series: Series; picker: React
 function SliceStatus({ target, error, slice, series }: {
   target: SliceTarget;
   error: Error | null;
-  slice: { index: number; z: number; distance_mm: number; outside: boolean } | undefined;
+  slice: Located | undefined;
   series: Series;
 }) {
   if (error) return <Text c="red.4" size="sm">{error.message}</Text>;
@@ -337,14 +354,12 @@ function Metadata({ series }: { series: Series }) {
       {rows.map(([label, value]) => (
         <DataList.Item key={label}>
           <DataList.ItemLabel>{label}</DataList.ItemLabel>
-          <DataList.ItemValue style={{ overflowWrap: "anywhere" }}>{value}</DataList.ItemValue>
+          <DataList.ItemValue className="wrap-anywhere">{value}</DataList.ItemValue>
         </DataList.Item>
       ))}
     </DataList>
   );
 }
-
-const inRange = (value: number, { min, max }: { min: number; max: number }) => value >= min && value <= max;
 
 /** An image from the API. If it fails, the API's reason replaces the browser's broken-image icon. */
 function ApiImage({ src, alt, onFailure, children }: {
