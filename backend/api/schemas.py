@@ -39,6 +39,11 @@ class SubmitPath(BaseModel):
     path: str = Field(min_length=1, description="DICOM directory, relative to the data folder", examples=["series_1"])
 
 
+class Directory(BaseModel):
+    name: str
+    indexed: bool  # a series from this folder has its analysis saved: the UI offers "Re-index"
+
+
 class Job(BaseModel):
     id: int
     path: str

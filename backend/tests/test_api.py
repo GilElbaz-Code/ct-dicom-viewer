@@ -40,10 +40,12 @@ def index(client, path):
 def test_index_a_folder_then_search_and_view_it(client, make_series):
     """The main flow: index a series, find it by thickness and by study description, pick a slice, get both images."""
     make_series("chest", n=5)  # 1 mm slices of study "CHEST", z from -100 to -90
-    assert index(client, "chest").status_code == 201
+    assert client.get("/api/directories").json() == [{"name": "chest", "indexed": False}]
+    assert index(client, "chest/").status_code == 201  # typed with a slash, still recognized as folder "chest"
     [job] = client.get("/api/jobs").json()
     assert job["status"] == "done"
     series_id = job["series_id"]
+    assert client.get("/api/directories").json() == [{"name": "chest", "indexed": True}]  # the UI offers Re-index
 
     assert [s["id"] for s in client.get("/api/series", params={"max_slice_thickness": 1.5}).json()] == [series_id]
     assert client.get("/api/series", params={"max_slice_thickness": 0.5}).json() == []

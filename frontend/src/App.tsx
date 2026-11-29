@@ -39,7 +39,7 @@ export function App() {
           <SegmentedControl
             size="md"
             value={tab}
-            onChange={(value) => setTab(value as Tab)}
+            onChange={setTab}
             data={[
               { value: "viewer", label: "Viewer" },
               { value: "search", label: "Search" },

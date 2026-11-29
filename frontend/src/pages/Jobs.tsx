@@ -1,28 +1,35 @@
 import {
   Alert,
+  Autocomplete,
   Badge,
   Button,
   FileInput,
   Group,
   Paper,
-  Pill,
   SimpleGrid,
   Stack,
   Table,
   Text,
-  TextInput,
   Title,
 } from "@mantine/core";
+import { usePrevious } from "@mantine/hooks";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type SubmitEvent, useState } from "react";
-import { type JobStatus, api, nextPage } from "../api";
+import { type SubmitEvent, useEffect, useState } from "react";
+import { type Job, type JobStatus, api, pagedQuery } from "../api";
 
-const STATUS: Record<JobStatus, { label: string; color: string }> = {
-  queued: { label: "Queued", color: "gray" },
-  running: { label: "Running", color: "blue" },
-  done: { label: "Done", color: "teal" },
-  failed: { label: "Failed", color: "red" },
-};
+const STATUS_COLOR: Record<JobStatus, string> = { queued: "gray", running: "blue", done: "teal", failed: "red" };
+
+const active = (job: Job) => job.status === "queued" || job.status === "running";
+
+/** Tray with an up arrow: marks the CSV picker as a file upload. */
+function UploadIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" />
+      <path d="M12 15V4M7 9l5-5 5 5" />
+    </svg>
+  );
+}
 
 /** Jobs are stored in the database, so this page shows the same list after closing and reopening the browser. */
 export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
@@ -35,15 +42,21 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
 
   const directories = useQuery({ queryKey: ["directories"], queryFn: api.directories });
   const jobs = useInfiniteQuery({
-    queryKey: ["jobs", batchId],
-    queryFn: ({ pageParam }) => api.jobs(batchId, pageParam),
-    initialPageParam: undefined as number | undefined,
-    getNextPageParam: nextPage,
+    ...pagedQuery(["jobs", batchId], (beforeId) => api.jobs(batchId, beforeId)),
     // Poll only while something is still waiting or running.
-    refetchInterval: (query) =>
-      query.state.data?.pages.flat().some((job) => job.status === "queued" || job.status === "running") ? 2000 : false,
+    refetchInterval: (query) => (query.state.data?.pages.flat().some(active) ? 2000 : false),
   });
-  const jobList = jobs.data?.pages.flat();
+  const jobList = jobs.data;
+  const indexing = new Set(jobList?.filter(active).map((job) => job.path)); // folders with a job waiting or running
+  // The newest finish time moves whenever a job settles, even one that finished between two polls: reload the folder
+  // list then, so its "Indexed" marks are current. Not when the jobs (re)load: the folder list is current then.
+  const lastFinished = jobList?.reduce((latest, job) => Math.max(latest, job.finished_at ? Date.parse(job.finished_at) : 0), 0);
+  const previousFinished = usePrevious(lastFinished);
+  useEffect(() => {
+    if (previousFinished !== undefined && lastFinished !== undefined && lastFinished !== previousFinished) {
+      void queryClient.invalidateQueries({ queryKey: ["directories"] });
+    }
+  }, [lastFinished, previousFinished, queryClient]);
 
   const refreshJobs = () => queryClient.invalidateQueries({ queryKey: ["jobs"] });
   const indexFolder = useMutation({
@@ -56,8 +69,8 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
   });
   const indexCsv = useMutation({
     mutationFn: api.indexCsv,
-    onSuccess: (created) => {
-      setBatchId(created[0]?.batch_id ?? null);
+    onSuccess: () => {
+      setBatchId(null); // new jobs appear on top of the full history; "CSV batch" narrows to one upload
       setCsv(null);
       refreshJobs();
     },
@@ -66,7 +79,8 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
 
   function submitPath(event: SubmitEvent) {
     event.preventDefault();
-    if (path.trim()) indexFolder.mutate(path.trim());
+    const folder = path.trim();
+    if (folder) indexFolder.mutate(folder);
   }
 
   return (
@@ -81,11 +95,20 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
             sagittal view.
           </Text>
           <Stack gap={0} my="sm">
-            {directories.data?.map((name) => (
-              <Group key={name} justify="space-between" py={6} style={{ borderBottom: "1px solid var(--mantine-color-dark-4)" }}>
-                <Text size="sm">{name}</Text>
-                <Button size="compact-sm" variant="light" disabled={indexFolder.isPending} onClick={() => indexFolder.mutate(name)}>
-                  Index
+            {directories.data?.map(({ name, indexed }) => (
+              <Group key={name} justify="space-between" py={6} className="folder-row">
+                <Group gap="xs">
+                  <Text size="sm">{name}</Text>
+                  {indexed && <Badge size="sm" variant="light" color="teal" tt="none">Indexed</Badge>}
+                </Group>
+                {/* Re-index is a deliberate choice: it rebuilds the series, e.g. after its files changed. */}
+                <Button
+                  size="compact-sm"
+                  variant={indexed ? "subtle" : "light"}
+                  disabled={indexFolder.isPending || indexing.has(name)}
+                  onClick={() => indexFolder.mutate(name)}
+                >
+                  {indexing.has(name) ? "Indexing…" : indexed ? "Re-index" : "Index"}
                 </Button>
               </Group>
             ))}
@@ -95,12 +118,13 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
           </Stack>
           <form onSubmit={submitPath}>
             <Group gap="xs" align="flex-end">
-              <TextInput
+              <Autocomplete
                 flex={1}
                 label="Or type a path inside the data directory"
                 placeholder="study_1/series_2"
+                data={directories.data?.map((d) => d.name) ?? []}
                 value={path}
-                onChange={(event) => setPath(event.currentTarget.value)}
+                onChange={setPath}
               />
               <Button type="submit" variant="default" loading={indexFolder.isPending}>
                 Index
@@ -119,7 +143,8 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
             <FileInput
               flex={1}
               label="CSV file"
-              placeholder="Choose a .csv file"
+              placeholder="Click to upload a .csv file"
+              leftSection={<UploadIcon />}
               accept=".csv,text/csv"
               clearable
               value={csv}
@@ -143,9 +168,10 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
         <Group justify="space-between" mb="sm">
           <Title order={2} fz="md">Jobs</Title>
           {batchId && (
-            <Pill withRemoveButton onRemove={() => setBatchId(null)} removeButtonProps={{ "aria-label": "Show all jobs" }}>
-              Only CSV batch {batchId.slice(0, 8)}
-            </Pill>
+            <Group gap="xs">
+              <Text size="sm" c="dimmed">Showing CSV batch {batchId.slice(0, 8)}</Text>
+              <Button size="compact-sm" variant="light" onClick={() => setBatchId(null)}>Show all jobs</Button>
+            </Group>
           )}
         </Group>
         <Table.ScrollContainer minWidth={760}>
@@ -153,7 +179,7 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>Job</Table.Th>
-                {batchId && <Table.Th>CSV row</Table.Th>}
+                <Table.Th>CSV row</Table.Th>
                 <Table.Th>Folder</Table.Th>
                 <Table.Th>Status</Table.Th>
                 <Table.Th>Result</Table.Th>
@@ -164,7 +190,7 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
               {jobList?.map((job) => (
                 <Table.Tr key={job.id}>
                   <Table.Td>{job.id}</Table.Td>
-                  {batchId && <Table.Td>{job.csv_row}</Table.Td>}
+                  <Table.Td>{job.csv_row}</Table.Td>
                   <Table.Td>
                     {job.path}
                     {job.batch_id && !batchId && (
@@ -174,8 +200,8 @@ export function Jobs({ onOpen }: { onOpen: (id: number) => void }) {
                     )}
                   </Table.Td>
                   <Table.Td>
-                    <Badge variant="light" tt="none" color={STATUS[job.status].color}>
-                      {STATUS[job.status].label}
+                    <Badge variant="light" tt="capitalize" color={STATUS_COLOR[job.status]}>
+                      {job.status}
                     </Badge>
                     <Text size="xs" c="dimmed">{job.stage} · attempt {job.attempt_count}</Text>
                   </Table.Td>

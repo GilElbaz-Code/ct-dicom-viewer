@@ -257,6 +257,15 @@ def like_literal(text: str | None) -> str:
     return (text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def analyzed_folders(folders: list[str]) -> set[str]:
+    """The folders (paths relative to DATA_DIR) whose series has a saved analysis."""
+    with pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT source_path FROM series WHERE source_path = ANY(%s) AND sagittal IS NOT NULL", (folders,)
+        ).fetchall()
+    return {row["source_path"] for row in rows}
+
+
 def get_series(series_id: int) -> SeriesRecord | None:
     with pool().connection() as conn:
         return cast(

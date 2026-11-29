@@ -1,7 +1,7 @@
 import { Alert, Button, Checkbox, Group, NumberInput, Paper, Stack, Table, Text, TextInput } from "@mantine/core";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { type SubmitEvent, useState } from "react";
-import { type SeriesFilters, api, nextPage } from "../api";
+import { type SeriesFilters, api, pagedQuery } from "../api";
 
 /** Queries across every indexed study, e.g. all series thinner than 1.5 mm. */
 export function Search({ onOpen }: { onOpen: (id: number) => void }) {
@@ -9,13 +9,8 @@ export function Search({ onOpen }: { onOpen: (id: number) => void }) {
   const [text, setText] = useState("");
   const [perStudy, setPerStudy] = useState(false);
   const [filters, setFilters] = useState<SeriesFilters>({});
-  const result = useInfiniteQuery({
-    queryKey: ["series", "search", filters],
-    queryFn: ({ pageParam }) => api.searchSeries(filters, pageParam),
-    initialPageParam: undefined as number | undefined,
-    getNextPageParam: nextPage,
-  });
-  const rows = result.data?.pages.flat();
+  const result = useInfiniteQuery(pagedQuery(["series", "search", filters], (beforeId) => api.searchSeries(filters, beforeId)));
+  const rows = result.data;
 
   function search(event: SubmitEvent) {
     event.preventDefault();
@@ -64,9 +59,10 @@ export function Search({ onOpen }: { onOpen: (id: number) => void }) {
 
       <Paper withBorder p="md">
         <Text size="sm" c="dimmed" mb="sm">
-          {rows
-            ? `${rows.length}${result.hasNextPage ? " most recent" : ""} ${filters.per_study ? "studies (newest matching series of each)" : "series"}`
-            : "Searching…"}
+          {/* Not "Searching…" after an error: the alert above says why there are no rows. */}
+          {result.isPending
+            ? "Searching…"
+            : rows && `${rows.length}${result.hasNextPage ? " most recent" : ""} ${filters.per_study ? "studies (newest matching series of each)" : "series"}`}
         </Text>
         <Table.ScrollContainer minWidth={760}>
           <Table highlightOnHover tabularNums verticalSpacing="sm">

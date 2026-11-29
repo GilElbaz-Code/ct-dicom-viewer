@@ -20,7 +20,7 @@ CREATE TABLE series (
     files                   text[] NOT NULL,        -- slice files, in the same order as z_positions
     sagittal                bytea,                  -- analysis output: mid-volume sagittal plane in HU
     sagittal_encoding       text,                   -- its byte format: float32le
-    source_path             text NOT NULL,
+    source_path             text NOT NULL,          -- the folder, resolved and relative to the data directory
     updated_at              timestamptz NOT NULL DEFAULT now(),  -- the version: image requests can name it
     -- A plane always carries its format, so bytes are never read in a format they were not written in.
     CONSTRAINT series_sagittal_encoding_check CHECK (
@@ -29,6 +29,7 @@ CREATE TABLE series (
 
 CREATE INDEX series_slice_thickness_idx ON series (slice_thickness);
 CREATE INDEX series_study_uid_idx ON series (study_uid);
+CREATE INDEX series_source_path_idx ON series (source_path);  -- marks the folders already indexed
 -- Description search is ILIKE '%text%': only trigram indexes serve a leading wildcard. A BitmapOr combines the two.
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE INDEX series_study_description_trgm_idx ON series USING gin (study_description gin_trgm_ops);

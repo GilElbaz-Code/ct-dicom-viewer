@@ -21,6 +21,11 @@ class JobRecord(TypedDict):
     stage: str
 
 
+class DirectoryRecord(TypedDict):
+    name: str
+    indexed: bool  # a series from this folder has its analysis saved
+
+
 class SeriesRecord(TypedDict):
     id: int
     series_uid: str

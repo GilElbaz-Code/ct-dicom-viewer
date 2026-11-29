@@ -1,5 +1,7 @@
 // Typed calls to the FastAPI backend. The types mirror backend/api/schemas.py.
 
+import { type QueryKey, infiniteQueryOptions } from "@tanstack/react-query";
+
 export type JobStatus = "queued" | "running" | "done" | "failed";
 
 export interface Job {
@@ -14,6 +16,11 @@ export interface Job {
   finished_at: string | null;
   attempt_count: number;
   stage: string;
+}
+
+export interface Directory {
+  name: string;
+  indexed: boolean; // a series from this folder has its analysis saved
 }
 
 export interface Series {
@@ -57,14 +64,23 @@ export type SeriesFilters = {
 };
 
 // Lists come in pages, newest first. A full page means there may be more: ask again with its last id.
-export const PAGE_SIZE = 100;
-export const nextPage = (page: { id: number }[]) => (page.length === PAGE_SIZE ? page[page.length - 1].id : undefined);
+const PAGE_SIZE = 100;
+const flatPages = <T>(data: { pages: T[][] }) => data.pages.flat(); // module-level, so the query memoizes the list
+
+export const pagedQuery = <T extends { id: number }>(queryKey: QueryKey, fetchPage: (beforeId?: number) => Promise<T[]>) =>
+  infiniteQueryOptions({
+    queryKey,
+    queryFn: ({ pageParam }) => fetchPage(pageParam),
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: (page) => (page.length === PAGE_SIZE ? page.at(-1)?.id : undefined),
+    select: flatPages<T>,
+  });
 
 // The window/level range the API accepts (Width and Level in backend/api/series.py).
 export const WINDOW_LIMITS = { width: { min: 1, max: 10000 }, level: { min: -2000, max: 5000 } };
 
 export class ApiError extends Error {
-  status: number;
+  readonly status: number;
   constructor(message: string, status: number) {
     super(message);
     this.status = status;
@@ -74,14 +90,16 @@ export class ApiError extends Error {
 // 409: the request named an older version (`v`) of a series that was indexed again since.
 export const isStale = (error: unknown) => error instanceof ApiError && error.status === 409;
 
+// Our errors carry a string; FastAPI's request validation errors carry a list.
+type ErrorBody = { detail?: string | { msg: string }[] } | null;
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, init);
-  const body = await response.json().catch(() => null);
+  const body: unknown = await response.json().catch(() => null);
   if (!response.ok) {
-    // Our errors carry a string; FastAPI's request validation errors carry a list.
-    const detail = body?.detail;
+    const detail = (body as ErrorBody)?.detail;
     throw new ApiError(
-      Array.isArray(detail) ? detail.map((d: { msg: string }) => d.msg).join("; ") : (detail ?? response.statusText),
+      Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : (detail ?? response.statusText),
       response.status,
     );
   }
@@ -102,7 +120,7 @@ export const api = {
   // `v` (updated_at as received, never re-formatted) makes the API answer 409 once the series is indexed again.
   locate: (series: Series, target: SliceTarget) =>
     request<Located>(`/series/${series.id}/locate?${query({ ...target, v: series.updated_at })}`),
-  directories: () => request<string[]>("/directories"),
+  directories: () => request<Directory[]>("/directories"),
   jobs: (batchId: string | null, beforeId?: number) =>
     request<Job[]>(`/jobs?${query({ batch_id: batchId ?? undefined, before_id: beforeId, limit: PAGE_SIZE })}`),
   indexFolder: (path: string) =>
@@ -125,12 +143,12 @@ export const api = {
 export const axialUrl = (series: Series, index: number, width: number, level: number) =>
   `/api/series/${series.id}/axial/${index}?${query({ window: width, level, v: series.updated_at })}`;
 
+export const sagittalUrl = (series: Series, width: number, level: number) =>
+  `/api/series/${series.id}/sagittal?${query({ window: width, level, v: series.updated_at })}`;
+
 // An <img> cannot read why it failed, so ask the same URL again for the API's error.
 export const imageError = (url: string) =>
   request<unknown>(url.replace(/^\/api/, "")).then(
     () => new Error("The image could not be displayed"),
     (error: Error) => error,
   );
-
-export const sagittalUrl = (series: Series, width: number, level: number) =>
-  `/api/series/${series.id}/sagittal?${query({ window: width, level, v: series.updated_at })}`;
