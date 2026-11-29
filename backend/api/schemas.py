@@ -2,11 +2,13 @@
 
 from datetime import datetime
 from http import HTTPStatus
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Query
 from pydantic import BaseModel, Field
+
+from core.types import JobStatus
 
 # Pages are newest first. A page shorter than `limit` is the last one; otherwise pass its last id as `before_id`.
 BeforeId = Annotated[
@@ -49,7 +51,7 @@ class Job(BaseModel):
     path: str
     batch_id: UUID | None
     csv_row: int | None  # the row in the CSV as a spreadsheet numbers it, header included; None for a single folder
-    status: Literal["queued", "running", "done", "failed"]
+    status: JobStatus
     error: str | None
     series_id: int | None
     created_at: datetime
