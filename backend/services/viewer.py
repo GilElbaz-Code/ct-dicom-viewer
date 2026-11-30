@@ -38,30 +38,40 @@ def get_series(series_id: int) -> SeriesRecord:
 
 def locate(z_positions: list[float], slice_spacing: float, z: float | None, index: int | None) -> LocatedRecord:
     """The slice closest to z (mm), or the slice at an index. Index 0 is the lowest z (most inferior)."""
-    if (z is None) == (index is None):
+    if (z is None and index is None) or (z is not None and index is not None):
         raise InvalidInput("Give either a location in mm (z) or a slice index")
     if z is not None and not isfinite(z):
         raise InvalidInput("Location must be finite")
     if not z_positions:
         raise InvalidInput("The series has no slice positions")
+
     last = len(z_positions) - 1
-    if index is None:
+    if index is not None:
+        if not 0 <= index <= last:
+            raise InvalidInput(f"Slice index must be between 0 and {last}")
+        distance_mm = 0.0
+        outside = False
+    else:
         assert z is not None  # exactly one of the two was given (checked above)
         above = bisect_left(z_positions, z)  # ascending: the first slice at or above z
-        if above == 0 or above > last:
-            index = min(above, last)  # beyond an end: that end slice
-        else:  # between two slices; <= makes a tie pick the lower index
-            index = above - 1 if z - z_positions[above - 1] <= z_positions[above] - z else above
-    elif not 0 <= index <= last:
-        raise InvalidInput(f"Slice index must be between 0 and {last}")
-    found = z_positions[index]
-    half_step = slice_spacing / 2
+        if above == 0:
+            index = 0
+        elif above > last:
+            index = last
+        elif z - z_positions[above - 1] <= z_positions[above] - z:
+            index = above - 1  # between two slices; <= makes a tie pick the lower index
+        else:
+            index = above
+        half_step = slice_spacing / 2
+        distance_mm = abs(z_positions[index] - z)
+        outside = z < z_positions[0] - half_step or z > z_positions[-1] + half_step
+
     return {
         "index": index,
-        "z": found,
+        "z": z_positions[index],
         "num_slices": len(z_positions),
-        "distance_mm": abs(found - z) if z is not None else 0.0,
-        "outside": z is not None and not z_positions[0] - half_step <= z <= z_positions[-1] + half_step,
+        "distance_mm": distance_mm,
+        "outside": outside,
     }
 
 
