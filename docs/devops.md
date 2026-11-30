@@ -4,7 +4,7 @@
 
 **Implemented**
 
-* [`backend/Dockerfile`](../backend/Dockerfile): one image for both API and worker; the compose `command` picks
+* [`backend/Dockerfile`](../backend/Dockerfile): one image for both API and worker; [`docker-compose.yml`](../docker-compose.yml) `command` picks
   the role. Based on `python:3.13-slim`; `uv sync --frozen --no-dev` installs exactly what `uv.lock` pins.
   Dependencies install before the code is copied, so code edits reuse the cached layer. Runs as non-root.
   The API runs two uvicorn processes; compose starts two worker replicas (`--scale worker=N` for more).
