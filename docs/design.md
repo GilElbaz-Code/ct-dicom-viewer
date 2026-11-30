@@ -274,7 +274,7 @@ additions.
 | Close browser after acceptance and return | Processing continues; job history and analyzed series are retrievable |
 | Pixel decoding fails after header extraction | Metadata remains searchable; job shows analysis failure and reason |
 | API crash after submission commit | The accepted job is a committed queued row; a worker claims it |
-| Worker interruption, or several workers claiming at once | Bounded recovery; no job is claimed twice, stale attempts cannot commit and completed jobs stay completed |
+| Worker interruption, or several workers claiming at once | One worker claims each attempt. After expiry, a retry receives a fresh token. The previous attempt can no longer publish results. |
 | Database unavailable during failure reporting | Recovery retries or records an outcome; missing original cause is stated honestly |
 | Select z/index and adjust window/level | Nearest axial image, matching sagittal marker, required metadata, default 400/40 and adjustable windowing |
 
