@@ -44,11 +44,11 @@ def run(claim: repository.Claim) -> None:
     except Exception as exc:
         logger.exception(f"Processing failed for job {job_id} while {stage}")
         repository.finish_failed_attempt(
-            claim=claim, error=describe(exc=exc, stage=stage, job_id=job_id), retryable=is_transient(exc=exc)
+            claim=claim, error=describe(exc=exc, stage=stage, job_id=job_id), retryable=_is_transient(exc=exc)
         )
 
 
-def is_transient(exc: BaseException) -> bool:
+def _is_transient(exc: BaseException) -> bool:
     """Database and storage outages are retried; problems with the data are not."""
     if isinstance(exc, (OperationalError, InterfaceError, PoolTimeout)):
         return True

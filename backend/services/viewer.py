@@ -65,7 +65,7 @@ def locate(z_positions: list[float], slice_spacing: float, z: float | None, inde
     }
 
 
-def current[R: (PositionRecord, AxialRecord, SagittalRecord)](row: R | None) -> R:
+def _current[R: (PositionRecord, AxialRecord, SagittalRecord)](row: R | None) -> R:
     """The row, if it exists and is still the version the client asked for (the query compared updated_at)."""
     if row is None:
         raise NotFound("Series not found")
@@ -75,12 +75,12 @@ def current[R: (PositionRecord, AxialRecord, SagittalRecord)](row: R | None) -> 
 
 
 def locate_in_series(series_id: int, z: float | None, index: int | None, version: datetime | None) -> LocatedRecord:
-    row = current(repository.get_positions(series_id=series_id, version=version))
+    row = _current(repository.get_positions(series_id=series_id, version=version))
     return locate(z_positions=row["z_positions"], slice_spacing=row["slice_spacing"], z=z, index=index)
 
 
 def axial_png(series_id: int, index: int, width: float, level: float, version: datetime | None) -> bytes:
-    series = current(repository.get_axial(series_id=series_id, index=index, version=version))
+    series = _current(repository.get_axial(series_id=series_id, index=index, version=version))
     if not series["analysis_available"]:
         raise InvalidInput("Analysis is not available; check the series job for its status and reason")
     path = series["file"]
@@ -100,7 +100,7 @@ def axial_png(series_id: int, index: int, width: float, level: float, version: d
 
 
 def sagittal_png(series_id: int, width: float, level: float, version: datetime | None) -> bytes:
-    row = current(repository.get_sagittal(series_id=series_id, version=version))
+    row = _current(repository.get_sagittal(series_id=series_id, version=version))
     if row["sagittal"] is None:
         raise InvalidInput("Analysis is not available; check the series job for its status and reason")
     # Stretch the slice axis to true physical proportions: one image row per pixel-spacing millimetre.

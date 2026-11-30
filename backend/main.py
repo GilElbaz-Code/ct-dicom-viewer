@@ -4,7 +4,7 @@ Routes are plain `def`: pydicom and psycopg block, so FastAPI runs them in its t
 Run locally with:  uv run uvicorn main:app --reload
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 
@@ -15,7 +15,7 @@ from db.pool import close_pool
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Release database resources when the API process stops."""
     try:
         yield

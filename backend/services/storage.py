@@ -3,7 +3,7 @@
 import os
 import stat
 import sys
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -12,7 +12,7 @@ from core.config import settings
 from core.errors import InvalidInput
 
 
-def library_path(path: Path) -> Path:
+def _library_path(path: Path) -> Path:
     root = settings.data_dir.resolve()
     resolved = (root / path).resolve()
     if not resolved.is_relative_to(root):
@@ -20,13 +20,13 @@ def library_path(path: Path) -> Path:
     return resolved
 
 
-def series_files(directory: Path, ancestors: tuple[Path, ...] = ()) -> Iterator[Path]:
+def series_files(directory: Path, ancestors: tuple[Path, ...] = ()) -> Generator[Path]:
     """Surface listing and stat errors, including when only one subtree is unreadable."""
-    directory = library_path(path=directory)
+    directory = _library_path(path=directory)
     if directory in ancestors:
         raise InvalidInput(f"Directory cycle at {directory.name}")
     for entry in directory.iterdir():
-        target = library_path(path=entry)
+        target = _library_path(path=entry)
         mode = target.stat().st_mode
         if stat.S_ISDIR(mode):
             yield from series_files(directory=target, ancestors=(*ancestors, directory))
@@ -39,7 +39,7 @@ def series_files(directory: Path, ancestors: tuple[Path, ...] = ()) -> Iterator[
 @contextmanager
 def open_slice(path: Path) -> Generator[BinaryIO]:
     """Recheck containment at every header or pixel read, including reads of older stored paths."""
-    with library_path(path=path).open("rb") as stream:
+    with _library_path(path=path).open("rb") as stream:
         # On the Linux deployment this also checks the opened file if a host path changed during open.
         if sys.platform == "linux":
             target = Path(os.readlink(f"/proc/self/fd/{stream.fileno()}"))

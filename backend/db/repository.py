@@ -71,13 +71,13 @@ def list_jobs(batch_id: UUID | None, before_id: int | None, limit: int) -> list[
     filters: dict[LiteralString, object] = {"batch_id = %(batch)s": batch_id, "id < %(before)s": before_id}
     with pool().connection() as conn:
         rows = conn.execute(
-            f"SELECT {JOB_COLUMNS} FROM jobs WHERE {where(filters)} ORDER BY id DESC LIMIT %(limit)s",
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE {_where(filters)} ORDER BY id DESC LIMIT %(limit)s",
             {"batch": batch_id, "before": before_id, "limit": limit},
         ).fetchall()
         return cast(list[JobRecord], rows)
 
 
-def where(filters: Mapping[LiteralString, object]) -> LiteralString:
+def _where(filters: Mapping[LiteralString, object]) -> LiteralString:
     """AND the constant SQL conditions whose value is given. Each query plan then fits the filters actually used,
     where `(%s IS NULL OR col = %s)` would leave psycopg's prepared (generic) plan unable to use the indexes."""
     return " AND ".join(condition for condition, value in filters.items() if value is not None) or "TRUE"
@@ -102,7 +102,7 @@ def claim_next(*, token: UUID) -> Claim | None:
         )
 
 
-def require_active_claim(*, conn: Connection[DictRow], claim: Claim) -> None:
+def _require_active_claim(*, conn: Connection[DictRow], claim: Claim) -> None:
     """Lock the job before writes so a stale attempt cannot race recovery or completion."""
     row = conn.execute(
         "SELECT id FROM jobs WHERE id = %s AND status = 'running' AND attempt_token = %s "
@@ -117,7 +117,7 @@ def finish_failed_attempt(*, claim: Claim, error: str, retryable: bool) -> None:
     """Record a failure only while its token still owns the job."""
     with pool().connection() as conn:
         try:
-            require_active_claim(conn=conn, claim=claim)
+            _require_active_claim(conn=conn, claim=claim)
         except StaleAttempt:
             return  # already settled, or recovery will record the expiry
         _settle_attempts(conn=conn, job_ids=[claim.job_id], error=error, retryable=retryable)
@@ -171,7 +171,7 @@ def _settle_attempts(*, conn: Connection[DictRow], job_ids: list[int], error: st
     )
 
 
-def upsert_series(*, conn: Connection[DictRow], series: dict[str, Any], replace_analyzed: bool) -> int:
+def _upsert_series(*, conn: Connection[DictRow], series: dict[str, Any], replace_analyzed: bool) -> int:
     """Write one complete version of a series: headers, slice files and plane always come from the same read."""
     updates = ", ".join(f"{field} = EXCLUDED.{field}" for field in SERIES_FIELDS[1:])
     row = conn.execute(
@@ -189,8 +189,8 @@ def upsert_series(*, conn: Connection[DictRow], series: dict[str, Any], replace_
 def save_series_metadata(*, claim: Claim, series: dict[str, Any]) -> int:
     """Make a new series searchable before analysis. An analyzed series keeps its current version meanwhile."""
     with pool().connection() as conn:
-        require_active_claim(conn=conn, claim=claim)
-        series_id = upsert_series(
+        _require_active_claim(conn=conn, claim=claim)
+        series_id = _upsert_series(
             conn=conn, series={**series, "sagittal": None, "sagittal_encoding": None}, replace_analyzed=False
         )
         conn.execute(
@@ -206,8 +206,8 @@ def save_analysis_and_finish_job(*, claim: Claim, series: dict[str, Any], sagitt
     Concurrent jobs for one SeriesInstanceUID each write a complete version; the last to finish wins.
     """
     with pool().connection() as conn:
-        require_active_claim(conn=conn, claim=claim)
-        series_id = upsert_series(
+        _require_active_claim(conn=conn, claim=claim)
+        series_id = _upsert_series(
             conn=conn, series={**series, "sagittal": sagittal, "sagittal_encoding": encoding}, replace_analyzed=True
         )
         conn.execute(
@@ -237,18 +237,18 @@ def search_series(
         "(study_description ILIKE %(pattern)s OR series_description ILIKE %(pattern)s)": description,
         "study_description ILIKE %(study_pattern)s": study_description,
     }
-    matches = f"SELECT {SERIES_COLUMNS} FROM series WHERE {where(filters)}"
+    matches = f"SELECT {SERIES_COLUMNS} FROM series WHERE {_where(filters)}"
     if per_study:
         matches = f"SELECT DISTINCT ON (study_uid) * FROM ({matches}) m ORDER BY study_uid, id DESC"
     # Without DISTINCT ON the planner flattens the subquery, so the cursor still reaches the primary key index.
     with pool().connection() as conn:
         rows = conn.execute(
-            f"SELECT * FROM ({matches}) s WHERE {where({'id < %(before)s': before_id})} "
+            f"SELECT * FROM ({matches}) s WHERE {_where({'id < %(before)s': before_id})} "
             "ORDER BY id DESC LIMIT %(limit)s",
             {
                 "thickness": max_slice_thickness,
-                "pattern": f"%{like_literal(description)}%",
-                "study_pattern": f"%{like_literal(study_description)}%",
+                "pattern": f"%{_like_literal(description)}%",
+                "study_pattern": f"%{_like_literal(study_description)}%",
                 "before": before_id,
                 "limit": limit,
             },
@@ -256,7 +256,7 @@ def search_series(
         return cast(list[SeriesRecord], rows)
 
 
-def like_literal(text: str | None) -> str:
+def _like_literal(text: str | None) -> str:
     """Escape LIKE's wildcards (backslash is PostgreSQL's default escape character)."""
     return (text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 

@@ -16,7 +16,7 @@ from services import ingest
 SPAWN = multiprocessing.get_context("spawn")
 
 
-def run_job(claim: repository.Claim) -> None:
+def _run_job(claim: repository.Claim) -> None:
     """The job process: a fresh interpreter, so a stuck decoder can be killed and its memory goes back with it."""
     try:
         ingest.run(claim=claim)
@@ -30,7 +30,7 @@ def work_once() -> bool:
     claim = repository.claim_next(token=uuid4())
     if claim is None:
         return False
-    process = SPAWN.Process(target=run_job, kwargs={"claim": claim}, name=f"job-{claim.job_id}")
+    process = SPAWN.Process(target=_run_job, kwargs={"claim": claim}, name=f"job-{claim.job_id}")
     process.start()
     process.join(timeout=max(0.0, claim.deadline - monotonic()))
     if process.is_alive():

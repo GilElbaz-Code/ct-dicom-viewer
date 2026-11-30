@@ -70,42 +70,14 @@ def read_series(directory: Path) -> SeriesInfo:
     slices: list[tuple[float, Path, SliceHeader]] = []
     first: Dataset | None = None  # series-level tags come from the first image file in name order
     series_uids: set[str] = set()
-    for path in sorted(series_files(directory=directory)):
-        try:
-            with open_slice(path=path) as stream:
-                ds = pydicom.dcmread(fp=stream, stop_before_pixels=True)
-        except InvalidDicomError:
-            if is_ancillary(path=path):
-                continue
-            # DICOM files often have no extension, so any other unreadable file may be a slice cut short.
-            raise InvalidInput(
-                f"{path.name} is not a readable DICOM file (empty or truncated?). "
-                f"Besides DICOM, a series folder may hold only {', '.join(sorted(ANCILLARY_SUFFIXES))} files"
-            ) from None
-        except (InvalidInput, OSError, MemoryError):
-            raise  # storage or memory trouble, not bad data: the job decides whether to retry
-        except Exception as exc:
-            raise InvalidInput(f"{path.name}: unreadable DICOM header ({type(exc).__name__}: {exc})") from None
-        check_deidentified(ds=ds, name=path.name)
-        if not is_image(ds=ds):
-            continue  # a DICOM object without pixels: a DICOMDIR, a structured report, ...
-        # pydicom returns a truncated file's header without complaint: a dropped end slice would still look regular.
-        missing = [tag for tag in REQUIRED_TAGS if tag not in ds]
-        if missing:
-            raise InvalidInput(f"{path.name} is missing {', '.join(missing)} (truncated or incomplete image?)")
+    for path in sorted(series_files(directory=directory)):  # for reproducible order, not filesystem order
+        parsed = _read_slice(path=path)
+        if parsed is None:
+            continue
+        ds, header = parsed
         if first is None:
             first = ds
         series_uids.add(ds.SeriesInstanceUID)
-        header = SliceHeader(
-            position=ds.ImagePositionPatient,
-            orientation=ds.ImageOrientationPatient,
-            modality=ds.get("Modality"),
-            frames=frame_count(ds=ds),
-            photometric=ds.get("PhotometricInterpretation"),
-            rows=int(ds.Rows),
-            columns=int(ds.Columns),
-            pixel_spacing=ds.get("PixelSpacing", []),
-        )
         slices.append((float(ds.ImagePositionPatient[2]), path, header))
 
     if first is None:
@@ -120,10 +92,6 @@ def read_series(directory: Path) -> SeriesInfo:
     z = [position for position, _, _ in slices]
     steps = np.diff(z)
 
-    def number(keyword: str) -> float | None:
-        value = first.get(keyword)
-        return float(value) if value not in (None, "") else None
-
     return SeriesInfo(
         series_uid=str(first.SeriesInstanceUID),
         study_uid=str(first.get("StudyInstanceUID", "")),
@@ -132,8 +100,8 @@ def read_series(directory: Path) -> SeriesInfo:
         series_description=first.get("SeriesDescription") or None,
         modality=first.get("Modality") or None,
         pixel_spacing=[float(v) for v in first.PixelSpacing] if "PixelSpacing" in first else None,
-        slice_thickness=number(keyword="SliceThickness"),
-        spacing_between_slices=number(keyword="SpacingBetweenSlices"),
+        slice_thickness=_optional_float(ds=first, keyword="SliceThickness"),
+        spacing_between_slices=_optional_float(ds=first, keyword="SpacingBetweenSlices"),
         slice_spacing=float(np.median(steps)),
         rows=int(first.Rows),
         columns=int(first.Columns),
@@ -143,12 +111,55 @@ def read_series(directory: Path) -> SeriesInfo:
     )
 
 
-def is_ancillary(*, path: Path) -> bool:
+def _read_slice(*, path: Path) -> tuple[Dataset, SliceHeader] | None:
+    """Read one slice header, returning None for non-image or allowed ancillary files."""
+    try:
+        with open_slice(path=path) as stream:
+            ds = pydicom.dcmread(fp=stream, stop_before_pixels=True)
+    except InvalidDicomError:
+        if _is_ancillary(path=path):
+            return None
+        # DICOM files often have no extension, so any other unreadable file may be a slice cut short.
+        raise InvalidInput(
+            f"{path.name} is not a readable DICOM file (empty or truncated?). "
+            f"Besides DICOM, a series folder may hold only {', '.join(sorted(ANCILLARY_SUFFIXES))} files"
+        ) from None
+    except (InvalidInput, OSError, MemoryError):
+        raise  # storage or memory trouble, not bad data: the job decides whether to retry
+    except Exception as exc:
+        raise InvalidInput(f"{path.name}: unreadable DICOM header ({type(exc).__name__}: {exc})") from None
+    _check_deidentified(ds=ds, name=path.name)
+    if not _is_image(ds=ds):
+        return None  # a DICOM object without pixels: a DICOMDIR, a structured report, ...
+    # pydicom returns a truncated file's header without complaint: a dropped end slice would still look regular.
+    missing = [tag for tag in REQUIRED_TAGS if tag not in ds]
+    if missing:
+        raise InvalidInput(f"{path.name} is missing {', '.join(missing)} (truncated or incomplete image?)")
+    header = SliceHeader(
+        position=ds.ImagePositionPatient,
+        orientation=ds.ImageOrientationPatient,
+        modality=ds.get("Modality"),
+        frames=_frame_count(ds=ds),
+        photometric=ds.get("PhotometricInterpretation"),
+        rows=int(ds.Rows),
+        columns=int(ds.Columns),
+        pixel_spacing=ds.get("PixelSpacing", []),
+    )
+    return ds, header
+
+
+def _optional_float(*, ds: Dataset, keyword: str) -> float | None:
+    """Return a numeric DICOM tag as float, or None when absent or empty."""
+    value = ds.get(keyword)
+    return float(value) if value not in (None, "") else None
+
+
+def _is_ancillary(*, path: Path) -> bool:
     """A document, picture or dotfile (such as .DS_Store) filed next to the slices."""
     return path.suffix.lower() in ANCILLARY_SUFFIXES or path.name.startswith(".")
 
 
-def check_deidentified(*, ds: Dataset, name: str) -> None:
+def _check_deidentified(*, ds: Dataset, name: str) -> None:
     """Upstream anonymization is assumed, so absent tags pass; only a file that says it still holds PHI is refused."""
     if str(ds.get("PatientIdentityRemoved", "")).strip().upper() == "NO":
         raise InvalidInput(f"{name} is not de-identified (PatientIdentityRemoved is NO); anonymize the series first")
@@ -158,13 +169,13 @@ def check_deidentified(*, ds: Dataset, name: str) -> None:
         )
 
 
-def frame_count(*, ds: Dataset) -> int:
+def _frame_count(*, ds: Dataset) -> int:
     """NumberOfFrames, or 1 when the tag is absent or empty. Not `or 1`: a stated 0 must stay 0 and be rejected."""
     value = ds.get("NumberOfFrames")
     return 1 if value in (None, "") else int(value)
 
 
-def is_image(*, ds: Dataset) -> bool:
+def _is_image(*, ds: Dataset) -> bool:
     """Image instances must be complete slices. A file whose SOP class is unreadable counts as a broken image."""
     sop_class = ds.get("SOPClassUID") or ds.file_meta.get("MediaStorageSOPClassUID")
     return "Rows" in ds or sop_class is None or "Image" in sop_class.name
@@ -172,45 +183,56 @@ def is_image(*, ds: Dataset) -> bool:
 
 def validate_geometry(*, info: SeriesInfo) -> None:
     """Reject geometry that a middle-column reconstruction cannot represent accurately."""
-    positions = np.asarray(info.z_positions, dtype=float)
+    _validate_z_positions(positions=np.asarray(info.z_positions, dtype=float), slice_spacing=info.slice_spacing)
+    spacing = np.asarray(info.pixel_spacing, dtype=float)
+    if spacing.shape != (2,) or not np.all(np.isfinite(spacing)) or np.any(spacing <= 0):
+        raise InvalidInput("Pixel spacing must contain two positive finite values")
+    _check_frame_size(rows=info.rows, columns=info.columns)  # every slice is checked to match below
+    row_mm, column_mm = spacing.tolist()
+    axial_size(rows=info.rows, columns=info.columns, row_mm=row_mm, column_mm=column_mm)
+    sagittal_size(rows=info.rows, slices=len(info.z_positions), slice_mm=info.slice_spacing, row_mm=row_mm)
+    if not info.headers:
+        return
+    origin = np.asarray(info.headers[0].position[:2], dtype=float)
+    for header in info.headers:
+        _validate_slice_header(header=header, rows=info.rows, columns=info.columns, spacing=spacing, origin=origin)
+
+
+def _validate_z_positions(*, positions: np.ndarray, slice_spacing: float) -> None:
+    """Ensure slice z positions are finite, distinct, and evenly spaced."""
     steps = np.diff(positions)
     if not np.all(np.isfinite(positions)):
         raise InvalidInput("Slice positions must be finite")
     if np.any(steps < 1e-3):
         raise InvalidInput("Several slices share one z position (more than one acquisition in the directory?)")
-    if not np.allclose(steps, info.slice_spacing, rtol=0.01, atol=0.01):
+    if not np.allclose(steps, slice_spacing, rtol=0.01, atol=0.01):
         raise InvalidInput("Irregular slice spacing requires resampling, which this viewer does not support")
-    spacing = np.asarray(info.pixel_spacing, dtype=float)
-    if spacing.shape != (2,) or not np.all(np.isfinite(spacing)) or np.any(spacing <= 0):
-        raise InvalidInput("Pixel spacing must contain two positive finite values")
-    check_frame_size(rows=info.rows, columns=info.columns)  # every slice is checked to match below
-    row_mm, column_mm = spacing.tolist()
-    axial_size(rows=info.rows, columns=info.columns, row_mm=row_mm, column_mm=column_mm)
-    sagittal_size(rows=info.rows, slices=len(positions), slice_mm=info.slice_spacing, row_mm=row_mm)
-    origin = None
-    for header in info.headers:
-        orientation = np.asarray(header.orientation, dtype=float)
-        if orientation.shape != (6,) or not np.allclose(orientation, [1, 0, 0, 0, 1, 0], atol=1e-4, rtol=0):
-            raise InvalidInput(
-                "The series is not axial in the supported orientation; oblique or flipped data needs resampling"
-            )
-        if header.modality != "CT" or header.frames != 1:
-            raise InvalidInput("The viewer supports single-frame CT images only")
-        if header.photometric != "MONOCHROME2":
-            raise InvalidInput("The viewer supports MONOCHROME2 images only")
-        if (header.rows, header.columns) != (info.rows, info.columns):
-            raise InvalidInput("Slices have inconsistent image dimensions")
-        current_spacing = np.asarray(header.pixel_spacing, dtype=float)
-        if current_spacing.shape != (2,) or not np.allclose(current_spacing, spacing):
-            raise InvalidInput("Slices have inconsistent pixel spacing")
-        xy = np.asarray(header.position[:2], dtype=float)
-        if origin is None:
-            origin = xy
-        if not np.all(np.isfinite(xy)) or not np.allclose(xy, origin, atol=0.01, rtol=0):
-            raise InvalidInput("Slice origins are shifted; this volume requires resampling")
 
 
-def check_frame_size(rows: int, columns: int) -> None:
+def _validate_slice_header(
+    *, header: SliceHeader, rows: int, columns: int, spacing: np.ndarray, origin: np.ndarray
+) -> None:
+    """Ensure every slice shares the supported axial CT orientation, format, size, spacing, and origin."""
+    orientation = np.asarray(header.orientation, dtype=float)
+    if orientation.shape != (6,) or not np.allclose(orientation, [1, 0, 0, 0, 1, 0], atol=1e-4, rtol=0):
+        raise InvalidInput(
+            "The series is not axial in the supported orientation; oblique or flipped data needs resampling"
+        )
+    if header.modality != "CT" or header.frames != 1:
+        raise InvalidInput("The viewer supports single-frame CT images only")
+    if header.photometric != "MONOCHROME2":
+        raise InvalidInput("The viewer supports MONOCHROME2 images only")
+    if (header.rows, header.columns) != (rows, columns):
+        raise InvalidInput("Slices have inconsistent image dimensions")
+    current_spacing = np.asarray(header.pixel_spacing, dtype=float)
+    if current_spacing.shape != (2,) or not np.allclose(current_spacing, spacing):
+        raise InvalidInput("Slices have inconsistent pixel spacing")
+    xy = np.asarray(header.position[:2], dtype=float)
+    if not np.all(np.isfinite(xy)) or not np.allclose(xy, origin, atol=0.01, rtol=0):
+        raise InvalidInput("Slice origins are shifted; this volume requires resampling")
+
+
+def _check_frame_size(rows: int, columns: int) -> None:
     # Each side is bounded too: a 65535 x 64 slice fits the pixel count but could never be drawn.
     if not (
         0 < rows <= settings.max_render_side
@@ -227,8 +249,8 @@ def load_hu(path: str) -> np.ndarray:
     """One slice in Hounsfield units (RescaleSlope and RescaleIntercept applied)."""
     with open_slice(path=Path(path)) as stream:
         ds = pydicom.dcmread(fp=stream)
-    check_frame_size(rows=int(ds.Rows), columns=int(ds.Columns))
-    if frame_count(ds=ds) != 1:
+    _check_frame_size(rows=int(ds.Rows), columns=int(ds.Columns))
+    if _frame_count(ds=ds) != 1:
         raise InvalidInput("The viewer supports single-frame CT images only")
     return apply_modality_lut(arr=ds.pixel_array, ds=ds)
 
@@ -261,14 +283,14 @@ def decode_plane(data: bytes, encoding: str | None, num_slices: int, rows: int) 
 
 
 def axial_size(*, rows: int, columns: int, row_mm: float, column_mm: float) -> tuple[int, int]:
-    return render_size(width=columns * column_mm / row_mm, height=rows)
+    return _render_size(width=columns * column_mm / row_mm, height=rows)
 
 
 def sagittal_size(*, rows: int, slices: int, slice_mm: float, row_mm: float) -> tuple[int, int]:
-    return render_size(width=rows, height=slices * slice_mm / row_mm)
+    return _render_size(width=rows, height=slices * slice_mm / row_mm)
 
 
-def render_size(width: float, height: float) -> tuple[int, int]:
+def _render_size(width: float, height: float) -> tuple[int, int]:
     """Fit both dimensions to the PNG limit with one scale factor, preserving physical proportions."""
     if not (isfinite(width) and isfinite(height) and width > 0 and height > 0):
         raise InvalidInput("The pixel or slice spacing gives the image no finite positive size")
