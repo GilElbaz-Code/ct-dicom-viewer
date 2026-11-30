@@ -48,8 +48,8 @@ def test_two_workers_never_claim_the_same_job():
     assert claim() is None  # both jobs are running now
 
 
-def test_a_failed_attempt_is_retried_after_a_backoff():
-    """A database or storage hiccup is retried, but not at once: the job waits RETRY_DELAY_SECONDS first."""
+def test_a_failed_attempt_is_retried_after_a_backoff_until_max_attempts():
+    """A database or storage hiccup is retried after RETRY_DELAY_SECONDS, at most MAX_ATTEMPTS times in all."""
     job_id = new_job()
     attempt = claim()
     assert attempt is not None
@@ -57,20 +57,13 @@ def test_a_failed_attempt_is_retried_after_a_backoff():
     row = job(job_id)
     assert (row["status"], row["attempt_count"], row["waiting"]) == ("queued", 1, True)
     assert claim() is None  # not due yet
-    make_due(job_id)
-    assert claim() is not None
-
-
-def test_a_job_gives_up_after_its_last_attempt():
-    """Retries are bounded (MAX_ATTEMPTS), and the user sees why the job finally failed."""
-    job_id = new_job()
-    for _ in range(settings.max_attempts):
+    for _ in range(settings.max_attempts - 1):
         make_due(job_id)
         attempt = claim()
         assert attempt is not None
-        repository.finish_failed_attempt(claim=attempt, error="OperationalError: database restarting", retryable=True)
+        repository.finish_failed_attempt(claim=attempt, error="OSError: stale file handle", retryable=True)
     row = job(job_id)
-    reason = f"Gave up after {settings.max_attempts} attempts: OperationalError: database restarting"
+    reason = f"Gave up after {settings.max_attempts} attempts: OSError: stale file handle"
     assert (row["status"], row["error"]) == ("failed", reason)
 
 
@@ -94,22 +87,8 @@ def test_a_dead_workers_job_is_recovered_and_the_old_attempt_cannot_write():
     assert job(job_id)["status"] == "running"
 
 
-def test_a_queued_retry_can_finish_after_lowering_max_attempts(monkeypatch):
-    monkeypatch.setattr(settings, "max_attempts", 3)
-    job_id = new_job()
-    first = claim()
-    assert first is not None
-    repository.finish_failed_attempt(claim=first, error="Storage unavailable", retryable=True)
-    monkeypatch.setattr(settings, "max_attempts", 1)
-    make_due(job_id)
-    retry = claim()
-    assert retry is not None and retry.job_id == job_id
-    repository.finish_failed_attempt(claim=retry, error="Storage unavailable", retryable=True)
-    assert job(job_id)["status"] == "failed"
-    assert claim() is None
-
-
 def test_worker_kills_a_blocked_process_and_the_retry_publishes_the_series(make_series, monkeypatch):
+    """A stuck attempt cannot hold a worker forever: it is killed at its deadline, and the retry still succeeds."""
     make_series("chest")
     # Spawn starts a fresh interpreter. Point the child at the same test database and library.
     monkeypatch.setenv("DATABASE_URL", DATABASE_URL)

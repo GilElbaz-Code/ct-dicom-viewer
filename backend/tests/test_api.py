@@ -115,6 +115,7 @@ def test_metadata_stays_searchable_when_analysis_fails(client, make_series, monk
 
 
 def test_a_failed_reindex_preserves_the_previous_viewer_version(client, make_series, monkeypatch):
+    """A re-index that fails leaves the last good version whole, so the viewer never mixes old and new slices."""
     make_series("chest", n=5)
     index(client, "chest")
     [original] = client.get("/api/series").json()

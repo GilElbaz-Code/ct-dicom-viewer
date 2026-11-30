@@ -307,7 +307,7 @@ The backend tests use small synthetic series. The frontend tests run with vitest
 |---|---|
 | `test_dicom.py` (no database) | Slices are ordered by position, not file name; the sagittal view is the middle column of every slice; window/level turns HU into grey; a file that says it was not de-identified is rejected |
 | `test_services.py` (no database) | Nearest slice selection, invalid locations, CSV row numbering and limits, and user-visible error messages |
-| `test_queue.py` (PostgreSQL) | Concurrent claiming, retry delays and exhaustion, changed attempt limits, stale writes, and a real child killed at its deadline followed by a successful retry |
+| `test_queue.py` (PostgreSQL) | Concurrent claiming, retry delays and exhaustion, stale writes, and a real child killed at its deadline followed by a successful retry |
 | `test_api.py` (PostgreSQL) | Index a folder, then search it by thickness and by study description (every series, and one row per study) and view it; a missing folder or one outside the library gets 400 and no job; each CSV row succeeds or fails on its own, with its reason and row number; sending the same batch twice runs it once; metadata stays searchable after analysis failure; a failed re-index preserves the previous viewer version; a superseded version returns 409 |
 | `frontend/tests/location.test.mjs` | Switching between mm and index keeps the slice chosen at a midpoint; a location in mm waits for the API's answer, an index inside the scan names its image at once |
 | `frontend/tests/pages.test.tsx` | A failed search shows its reason; a folder whose job is already done is marked indexed; picking a series hands its id to the app; a remembered series that no longer exists is forgotten |

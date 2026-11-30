@@ -38,7 +38,7 @@ Check with `docker compose version`: older versions cannot read the optional `.e
    ```
 
 3. Open **http://localhost:8080**. On **Jobs**, click **Index** next to each folder, or upload
-   [`examples/sample_batch.csv`](examples/sample_batch.csv). Each series takes a few seconds.
+   [`examples/sample_batch.csv`](examples/sample_batch.csv). Each series takes up to a minute.
    [`examples/batch_with_errors.csv`](examples/batch_with_errors.csv) shows how failed rows are reported.
 4. On **Viewer**, pick a series and enter a location in mm or a slice index. Change the window with the presets
    or the width/level fields (default soft tissue, 400/40). **Search** runs queries across studies. The samples
@@ -57,19 +57,14 @@ series and mark its job done together. It is also the job queue (`FOR UPDATE SKI
 place in the queue commit together and no second store is needed. The schema is
 [`backend/schema.sql`](backend/schema.sql), loaded by Postgres when its volume is first created.
 
-**At a million series**, PostgreSQL remains a reasonable metadata index, but stored planes and file arrays
-make storage and query measurements essential. What I would change:
+**At a million series** PostgreSQL still works as the metadata index. What I would change:
 
-* Move the sagittal planes (float32 HU, ~700 KB each, ~700 GB in total) out of the database into object storage (S3/MinIO),
-  keeping only the key in the row.
-* "Description contains" searches already use `pg_trgm` GIN indexes, and the lists are paged by id (keyset), so
-  deep pages avoid scanning and discarding an increasing OFFSET. Filter selectivity still affects latency.
-  Elasticsearch/OpenSearch only if search
-  grows into free text or facets over many header fields.
-* Split studies into their own table and keep extra header fields in an indexed JSONB column, so new query fields
-  need no schema change. Today a schema change needs a fresh database volume; at that scale it needs versioned
-  migrations (for example Alembic).
-* Partition or archive the `jobs` table by month; put PgBouncer in front and a read replica behind the search page.
+* Move the sagittal planes (~700 KB each, ~700 GB in total) to object storage (S3/MinIO), keeping only the key in the row.
+* Keep the trigram indexes and keyset paging already in place; add Elasticsearch/OpenSearch only if search grows
+  into free text or facets over many header fields.
+* Give studies their own table, keep extra header fields in an indexed JSONB column, and replace the fresh-volume
+  `schema.sql` with versioned migrations (Alembic).
+* Partition or archive `jobs` by month; add PgBouncer, and a read replica behind the search page.
 * For population-level analytics, export to Parquet nightly and query it with DuckDB.
 
 ## How it works
