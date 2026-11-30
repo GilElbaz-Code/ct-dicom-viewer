@@ -45,7 +45,7 @@ one, compose falls back to a dev default (`ctviewer`). Images contain no secrets
 
 1. **Backend:** `ruff check`, `ruff format --check`, `pytest` against a PostgreSQL service container.
 2. **Frontend:** `npm run lint`, `npm test`, `npm run build`.
-3. **Images:** `docker compose up --build --wait`, then a smoke test through nginx.
+3. **Images:** Mount a small synthetic CT series and run `docker compose up --build --wait`. Through nginx, submit the series and poll its job until `done`. Fail the check on `failed` or timeout. Fetch an axial slice and verify a `200` response with a decodable PNG.
 4. **On `main`:** push images to a registry, tagged with the commit SHA.
 
 Registry credentials live in GitHub encrypted secrets; production secrets come from a secret manager, with no fallback.
