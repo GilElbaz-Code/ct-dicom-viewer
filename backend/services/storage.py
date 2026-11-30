@@ -3,7 +3,7 @@
 import os
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -37,7 +37,7 @@ def series_files(directory: Path, ancestors: tuple[Path, ...] = ()) -> Iterator[
 
 
 @contextmanager
-def open_slice(path: Path) -> Iterator[BinaryIO]:
+def open_slice(path: Path) -> Generator[BinaryIO]:
     """Recheck containment at every header or pixel read, including reads of older stored paths."""
     with library_path(path=path).open("rb") as stream:
         # On the Linux deployment this also checks the opened file if a host path changed during open.

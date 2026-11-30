@@ -24,7 +24,7 @@ def run(claim: repository.Claim) -> None:
     job_id = claim.job_id
     stage = "reading headers"
     try:
-        directory = resolve_inside_data_dir(raw=claim.path)
+        directory = resolve_inside_data_dir(raw_path=claim.path)
         info = dicom.read_series(directory=directory)
         series = {f.name: getattr(info, f.name) for f in fields(info) if f.name != "headers"}
         root = settings.data_dir.resolve()
@@ -65,14 +65,14 @@ def describe(exc: BaseException, stage: str, job_id: int) -> str:
     return f"Unexpected error while {stage}; see the worker log for job {job_id}"
 
 
-def resolve_inside_data_dir(raw: str) -> Path:
+def resolve_inside_data_dir(raw_path: str) -> Path:
     """Relative paths start at DATA_DIR. '..' and symlinks are resolved first, so nothing outside it can be read."""
     root = settings.data_dir.resolve()
-    path = (root / raw.strip()).resolve()
+    path = (root / raw_path.strip()).resolve()
     if not path.is_relative_to(root):
-        raise InvalidInput(f"{raw} is outside the data directory")
+        raise InvalidInput(f"{raw_path} is outside the data directory")
     if path == root:
         raise InvalidInput("Choose a series folder inside the data directory, not the data directory itself")
     if not path.is_dir():
-        raise InvalidInput(f"Directory not found: {raw}")
+        raise InvalidInput(f"Directory not found: {raw_path}")
     return path

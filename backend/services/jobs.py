@@ -13,7 +13,7 @@ from services import ingest
 
 def submit(path: str) -> JobRecord:
     """One folder, checked now: a typo or a path outside the data directory is answered at once, not as a failed job."""
-    ingest.resolve_inside_data_dir(raw=path)
+    ingest.resolve_inside_data_dir(raw_path=path)
     return repository.create_jobs(paths=[path], batch_id=None)[0]
 
 
